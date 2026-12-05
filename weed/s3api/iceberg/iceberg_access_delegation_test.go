@@ -1,10 +1,12 @@
 package iceberg
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
@@ -43,32 +45,44 @@ func TestBuildFileIOConfigWithholdsEndpointFromCredentialVendingClients(t *testi
 
 	r := httptest.NewRequest(http.MethodGet, "/v1/namespaces/ns/tables/t", nil)
 	r.Header.Set(accessDelegationHeader, "vended-credentials")
-	if got, _ := s.buildFileIOConfig(r, "s3://warehouse/ns/t"); len(got) != 0 {
+	if got, _ := s.buildFileIOConfig(r, "s3://warehouse/ns/t", nil); len(got) != 0 {
 		t.Fatalf("buildFileIOConfig() = %v, want empty for a vended-credentials request", got)
 	}
 
 	plain := httptest.NewRequest(http.MethodGet, "/v1/namespaces/ns/tables/t", nil)
-	if got, _ := s.buildFileIOConfig(plain, "s3://warehouse/ns/t"); got["s3.endpoint"] != s.s3Endpoint {
+	if got, _ := s.buildFileIOConfig(plain, "s3://warehouse/ns/t", nil); got["s3.endpoint"] != s.s3Endpoint {
 		t.Fatalf("s3.endpoint = %q, want %q", got["s3.endpoint"], s.s3Endpoint)
 	}
 }
 
-// The body of a load response depends on the delegation header, so a cache in
-// front of the catalog must not key on the URL alone.
+// The body of a load response depends on the delegation header and on the
+// session lifetime asked for, so a cache in front of the catalog must not key
+// on the URL alone, nor hand a session vended for one lifetime to another.
 func TestWriteLoadResultVariesOnTheDelegationHeader(t *testing.T) {
 	rec := httptest.NewRecorder()
 	writeLoadResult(rec, http.StatusOK, LoadTableResult{})
-	if got := rec.Header().Get("Vary"); got != accessDelegationHeader {
-		t.Fatalf("Vary = %q, want %q", got, accessDelegationHeader)
+	want := accessDelegationHeader + ", " + credentialDurationHeader
+	if got := rec.Header().Get("Vary"); got != want {
+		t.Fatalf("Vary = %q, want %q", got, want)
 	}
 }
 
 func TestLoadTableResultOmitsConfigForCredentialVendingClients(t *testing.T) {
-	s := &Server{s3Endpoint: "http://seaweed.example:8333"}
+	s := &Server{filerClient: newMemFiler(), s3Endpoint: "http://seaweed.example:8333"}
 	r := httptest.NewRequest(http.MethodGet, "/v1/namespaces/ns/tables/t", nil)
 	r.Header.Set(accessDelegationHeader, "vended-credentials")
 
-	getResp := s3tables.GetTableResponse{MetadataLocation: "s3://bkt/ns/t/metadata/v1.metadata.json"}
+	// stored with its metadata, as a create stores it: a location whose file
+	// cannot be read fails the load (TestBuildLoadTableResultNeverReturnsNilMetadata)
+	md, err := newTableMetadata(uuid.New(), "s3://bkt/ns/t", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := json.Marshal(md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getResp := s3tables.GetTableResponse{MetadataLocation: "s3://bkt/ns/t/metadata/v1.metadata.json", Metadata: &s3tables.TableMetadata{FullMetadata: full}}
 	result, err := s.buildLoadTableResult(r, getResp, "bkt", []string{"ns"}, "t")
 	if err != nil {
 		t.Fatalf("buildLoadTableResult() error = %v", err)

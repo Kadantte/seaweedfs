@@ -1,7 +1,9 @@
 package shell
 
 import (
+	"context"
 	"flag"
+	"fmt"
 	"io"
 	"time"
 
@@ -55,6 +57,13 @@ func (c *commandMqTopicCompact) Do(args []string, commandEnv *CommandEnv, writer
 		return err
 	}
 
+	// The AssignVolumeRequest collection falls back to the path rule and the
+	// filer default when empty, so the empty-named collection cannot be
+	// requested explicitly.
+	if *collection == CollectionDefault {
+		return fmt.Errorf("%s is not a usable collection name here; omit -collection to inherit the configured collection", CollectionDefault)
+	}
+
 	storagePreference := &operation.StoragePreference{
 		Replication: *replication,
 		Collection:  *collection,
@@ -65,11 +74,12 @@ func (c *commandMqTopicCompact) Do(args []string, commandEnv *CommandEnv, writer
 
 	// read topic configuration
 	fca := filer_client.NewFilerClientAccessor(
-		[]pb.ServerAddress{commandEnv.option.FilerAddress},
+		[]pb.ServerAddress{commandEnv.FilerAddress()},
 		commandEnv.option.GrpcDialOption,
 	)
+	fca.TokenSource = commandEnv.option.FilerTokenSource
 	t := topic.NewTopic(*namespace, *topicName)
-	topicConf, err := fca.ReadTopicConfFromFiler(t)
+	topicConf, err := fca.ReadTopicConfFromFiler(context.Background(), t)
 	if err != nil {
 		return err
 	}

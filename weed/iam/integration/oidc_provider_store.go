@@ -2,7 +2,6 @@ package integration
 
 import (
 	"context"
-	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,10 +13,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Sentinel errors returned by the IAM manager and OIDCProviderStore. Callers
@@ -27,6 +32,9 @@ import (
 var (
 	ErrOIDCProviderNotFound      = errors.New("OIDC provider not found")
 	ErrOIDCProviderAlreadyExists = errors.New("OIDC provider already exists")
+	// ErrOIDCProviderStatic refuses a change to a provider defined in the
+	// server's IAM config file: change it there instead.
+	ErrOIDCProviderStatic = errors.New("OIDC provider is defined in the IAM config file")
 )
 
 // OIDCProviderRecord is the persisted, IAM-managed view of an OIDC identity
@@ -84,7 +92,26 @@ type OIDCProviderStore interface {
 	GetProviderByIssuerAndAccount(ctx context.Context, filerAddress string, issuer, accountID string) (*OIDCProviderRecord, error)
 	ListProviders(ctx context.Context, filerAddress string) ([]*OIDCProviderRecord, error)
 	DeleteProvider(ctx context.Context, filerAddress string, arn string) error
+	// UpdateProvider replaces a provider's record with update's result,
+	// atomically: the write or delete happens only against the record update
+	// saw, so a change in between applies update again to what the other
+	// writer left.
+	UpdateProvider(ctx context.Context, filerAddress string, arn string, update OIDCProviderUpdate) error
 }
+
+// OIDCProviderUpdate computes a provider's new record from its current one,
+// nil when the provider does not exist. It returns nil to delete the
+// provider, and an error to leave it unchanged. It may run more than once: it
+// is called again with the fresh record when another writer changed the
+// provider in between.
+type OIDCProviderUpdate func(current *OIDCProviderRecord) (*OIDCProviderRecord, error)
+
+// maxProviderUpdateAttempts bounds UpdateProvider's retries under contention.
+const maxProviderUpdateAttempts = 10
+
+// errProviderUpdateContended is returned when the provider kept changing
+// under UpdateProvider for maxProviderUpdateAttempts reads.
+var errProviderUpdateContended = errors.New("OIDC provider changed concurrently; retry")
 
 // MemoryOIDCProviderStore is a process-local store, suitable for tests and
 // single-node deployments. It also acts as the in-memory cache hydrated from
@@ -181,12 +208,34 @@ func (m *MemoryOIDCProviderStore) DeleteProvider(ctx context.Context, _ string, 
 	return nil
 }
 
+// UpdateProvider applies update under the store's lock (filerAddress ignored
+// for the memory store).
+func (m *MemoryOIDCProviderStore) UpdateProvider(ctx context.Context, _ string, arn string, update OIDCProviderUpdate) error {
+	if arn == "" {
+		return fmt.Errorf("ARN is required")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next, err := update(copyOIDCProviderRecord(m.providers[arn]))
+	if err != nil {
+		return err
+	}
+	if next == nil {
+		delete(m.providers, arn)
+		return nil
+	}
+	next.ARN = arn
+	m.providers[arn] = copyOIDCProviderRecord(next)
+	return nil
+}
+
 // FilerOIDCProviderStore persists records as JSON files in a filer directory,
 // mirroring FilerRoleStore.
 type FilerOIDCProviderStore struct {
 	grpcDialOption       grpc.DialOption
 	basePath             string
 	filerAddressProvider func() string
+	names                *storedNameRekey
 }
 
 // NewFilerOIDCProviderStore returns a filer-backed store. Default path
@@ -200,6 +249,17 @@ func NewFilerOIDCProviderStore(config map[string]interface{}, filerAddressProvid
 		if bp, ok := config["basePath"].(string); ok && bp != "" {
 			store.basePath = strings.TrimSuffix(bp, "/")
 		}
+	}
+	store.names = &storedNameRekey{
+		dir:  store.basePath,
+		name: store.fileName,
+		keyOf: func(content []byte) string {
+			var record OIDCProviderRecord
+			if json.Unmarshal(content, &record) != nil {
+				return ""
+			}
+			return record.ARN
+		},
 	}
 	glog.V(2).Infof("Initialized FilerOIDCProviderStore with basePath %s", store.basePath)
 	return store
@@ -218,8 +278,9 @@ func (f *FilerOIDCProviderStore) resolveFilerAddress(filerAddress string) string
 func (f *FilerOIDCProviderStore) fileName(arn string) string {
 	// Hash the ARN to a fixed-width filename so we can store any character set
 	// (including the URL fragments AWS lets through) without filer-path issues.
-	h := sha1.Sum([]byte(arn))
-	return hex.EncodeToString(h[:]) + ".json"
+	h := util.NewSha1()
+	h.Write([]byte(arn))
+	return hex.EncodeToString(h.Sum(nil)) + ".json"
 }
 
 // StoreProvider persists `record` as JSON.
@@ -237,8 +298,8 @@ func (f *FilerOIDCProviderStore) StoreProvider(ctx context.Context, filerAddress
 		return fmt.Errorf("marshal OIDC provider: %v", err)
 	}
 
-	return f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
-		_, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+	return f.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+		err := filer_pb.CreateEntry(ctx, client, &filer_pb.CreateEntryRequest{
 			Directory: f.basePath,
 			Entry: &filer_pb.Entry{
 				Name:        f.fileName(record.ARN),
@@ -266,16 +327,21 @@ func (f *FilerOIDCProviderStore) GetProviderByARN(ctx context.Context, filerAddr
 	}
 
 	var data []byte
-	err := f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{
+	err := f.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: f.basePath,
 			Name:      f.fileName(arn),
 		})
+		// Only a confirmed absence is ErrOIDCProviderNotFound: callers create
+		// on it, so an unreachable filer must not read as "no such provider".
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return fmt.Errorf("%w: %s", ErrOIDCProviderNotFound, arn)
+		}
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrOIDCProviderNotFound, err)
+			return fmt.Errorf("lookup OIDC provider %s: %w", arn, err)
 		}
 		if resp.Entry == nil {
-			return fmt.Errorf("OIDC provider not found: %s", arn)
+			return fmt.Errorf("%w: %s", ErrOIDCProviderNotFound, arn)
 		}
 		data = resp.Entry.Content
 		return nil
@@ -334,7 +400,7 @@ func (f *FilerOIDCProviderStore) ListProviders(ctx context.Context, filerAddress
 	}
 
 	var out []*OIDCProviderRecord
-	err := f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	err := f.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		// Stream-paginate via StartFromFileName so deployments with more
 		// than 1000 providers don't get a silently truncated list.
 		const pageSize = 1000
@@ -394,7 +460,7 @@ func (f *FilerOIDCProviderStore) DeleteProvider(ctx context.Context, filerAddres
 	if filerAddress == "" {
 		return fmt.Errorf("filer address is required")
 	}
-	return f.withFilerClient(filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+	return f.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
 			Directory:    f.basePath,
 			Name:         f.fileName(arn),
@@ -413,8 +479,137 @@ func (f *FilerOIDCProviderStore) DeleteProvider(ctx context.Context, filerAddres
 	})
 }
 
-func (f *FilerOIDCProviderStore) withFilerClient(filerAddress string, fn func(filer_pb.SeaweedFilerClient) error) error {
-	return pb.WithGrpcFilerClient(false, 0, pb.ServerAddress(filerAddress), f.grpcDialOption, fn)
+// UpdateProvider reads the provider's entry, applies update, and writes the
+// result on the condition that the entry is unchanged since the read —
+// absent, when the provider did not exist — so the filer refuses a write
+// racing another writer's change or delete, and update is applied again to
+// what that writer left. A delete is made on the same condition, so it
+// removes the record update saw and not one written after it.
+func (f *FilerOIDCProviderStore) UpdateProvider(ctx context.Context, filerAddress string, arn string, update OIDCProviderUpdate) error {
+	filerAddress = f.resolveFilerAddress(filerAddress)
+	if filerAddress == "" {
+		return fmt.Errorf("filer address is required")
+	}
+	if arn == "" {
+		return fmt.Errorf("ARN is required")
+	}
+	return f.withFilerClient(ctx, filerAddress, func(client filer_pb.SeaweedFilerClient) error {
+		for attempt := 0; attempt < maxProviderUpdateAttempts; attempt++ {
+			var entry *filer_pb.Entry
+			var current *OIDCProviderRecord
+			resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
+				Directory: f.basePath,
+				Name:      f.fileName(arn),
+			})
+			switch {
+			case errors.Is(err, filer_pb.ErrNotFound):
+			case err != nil:
+				return fmt.Errorf("lookup OIDC provider %s: %w", arn, err)
+			case resp.Entry != nil:
+				entry = resp.Entry
+				current = &OIDCProviderRecord{}
+				if err := json.Unmarshal(entry.Content, current); err != nil {
+					return fmt.Errorf("failed to deserialize OIDC provider %s: %v", arn, err)
+				}
+			}
+
+			next, err := update(current)
+			if err != nil {
+				return err
+			}
+			if next == nil {
+				if entry == nil {
+					return nil
+				}
+				deleted, err := f.deleteProviderEntryIfUnchanged(ctx, client, entry)
+				if err != nil {
+					return fmt.Errorf("failed to delete OIDC provider %s: %w", arn, err)
+				}
+				if !deleted {
+					glog.V(3).Infof("OIDC provider %s changed before its delete; retrying", arn)
+					continue
+				}
+				return nil
+			}
+			next.ARN = arn
+			data, err := json.MarshalIndent(next, "", "  ")
+			if err != nil {
+				return fmt.Errorf("failed to serialize OIDC provider %s: %v", arn, err)
+			}
+
+			clause := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}
+			if entry != nil {
+				clause = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry}
+			}
+			now := time.Now().Unix()
+			created, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+				Directory: f.basePath,
+				Entry: &filer_pb.Entry{
+					Name: f.fileName(arn),
+					Attributes: &filer_pb.FuseAttributes{
+						Mtime:    now,
+						Crtime:   now,
+						FileMode: uint32(0600),
+					},
+					Content: data,
+				},
+				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}},
+			})
+			if isEntryWriteConflict(created, err) {
+				glog.V(3).Infof("OIDC provider %s changed during update; retrying", arn)
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("failed to store OIDC provider %s: %v", arn, err)
+			}
+			if created.Error != "" {
+				return fmt.Errorf("failed to store OIDC provider %s: %s", arn, created.Error)
+			}
+			return nil
+		}
+		return fmt.Errorf("update OIDC provider %s: %w", arn, errProviderUpdateContended)
+	})
+}
+
+// deleteProviderEntryIfUnchanged deletes the provider's entry if it still
+// equals entry, reporting false when it changed. The delete is routed and
+// locked as the conditional CreateEntry of the same path is, so the two
+// serialize.
+func (f *FilerOIDCProviderStore) deleteProviderEntryIfUnchanged(ctx context.Context, client filer_pb.SeaweedFilerClient, entry *filer_pb.Entry) (bool, error) {
+	fullPath := f.basePath + "/" + entry.Name
+	resp, err := client.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+		LockKey:   fullPath,
+		RequestId: uuid.NewString(),
+		RouteKey:  s3_constants.ObjectWriteRouteKeyPrefix + fullPath,
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: entry,
+		}}},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type: filer_pb.ObjectMutation_DELETE, Directory: f.basePath, Name: entry.Name, IsDeleteData: true,
+		}},
+	})
+	if err != nil {
+		if status.Code(err) == codes.FailedPrecondition {
+			return false, nil
+		}
+		return false, err
+	}
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		return false, nil
+	}
+	if resp.Error != "" {
+		return false, errors.New(resp.Error)
+	}
+	return true, nil
+}
+
+func (f *FilerOIDCProviderStore) withFilerClient(ctx context.Context, filerAddress string, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return pb.WithGrpcFilerClient(false, 0, pb.ServerAddress(filerAddress), f.grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		if err := f.names.ensure(ctx, filerAddress, client); err != nil {
+			return err
+		}
+		return fn(client)
+	})
 }
 
 // DeriveOIDCProviderARN turns an issuer URL into the canonical IAM ARN AWS uses.

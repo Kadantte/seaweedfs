@@ -8,6 +8,8 @@ import (
 	"syscall"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 const (
@@ -38,13 +40,19 @@ func (wfs *WFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr str
 		return 0, fuse.EINVAL
 	}
 
-	_, _, entry, status := wfs.maybeReadEntry(header.NodeId)
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
+	_, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
 	if status != fuse.OK {
 		return 0, status
 	}
 	if entry == nil {
 		return 0, fuse.ENOENT
 	}
+	// An open handle's Extended map is shared with the writers of its
+	// entry, so the value is copied out while the entry lock is held.
+	unlock, entry := lockExtendedForRead(fh, entry)
+	defer unlock()
 	if entry.Extended == nil {
 		return 0, fuse.ENOATTR
 	}
@@ -58,6 +66,20 @@ func (wfs *WFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr str
 	copy(dest, data)
 
 	return uint32(len(data)), fuse.OK
+}
+
+// lockExtendedForRead returns the entry whose Extended map the caller may
+// read until it calls unlock. An open handle's entry is changed in place by
+// setxattr, removexattr, truncate to zero and the metadata merges, all under
+// the LockedEntry lock, and SetEntry can swap the entry since maybeReadEntry
+// returned it, so the read takes that lock and the handle's current entry.
+// Any other entry is a private copy.
+func lockExtendedForRead(fh *FileHandle, entry *filer_pb.Entry) (unlock func(), current *filer_pb.Entry) {
+	if fh == nil {
+		return func() {}, entry
+	}
+	fh.entry.RLock()
+	return fh.entry.RUnlock, fh.entry.Entry
 }
 
 // SetXAttr writes an extended attribute.
@@ -105,40 +127,62 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 		}
 	}
 
-	path, fh, entry, status := wfs.maybeReadEntry(input.NodeId)
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
+	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK {
 		return status
 	}
 	if entry == nil {
 		return fuse.ENOENT
 	}
+	if path != "" {
+		var unlock func()
+		if path, fh, entry, unlock, status = wfs.lockNodePublication(ctx, input.NodeId, path, fh, entry); status != fuse.OK {
+			return status
+		}
+		defer unlock()
+		if entry == nil {
+			return fuse.ENOENT
+		}
+	}
+	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && path != "" {
+		_, code := wfs.saveEntryAttributes(ctx, path, snapshot, 0, func(next *filer_pb.Entry) fuse.Status {
+			return applyXAttr(next, input.Flags, attr, data)
+		}, func(live, acked *filer_pb.Entry) {
+			if live.Extended == nil {
+				live.Extended = make(map[string][]byte)
+			}
+			live.Extended[XATTR_PREFIX+attr] = append([]byte(nil), acked.Extended[XATTR_PREFIX+attr]...)
+		})
+		return code
+	}
 	if fh != nil {
+		active := wfs.fhLockTable.AcquireLock("xattr", fh.fh, util.ExclusiveLock)
+		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
+		if wfs.shuttingDown.Load() {
+			return fuse.EIO
+		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
+		// Readers take only the LockedEntry lock. Re-read the entry under
+		// it in case SetEntry swapped the pointer since maybeReadEntry.
+		fh.entry.Lock()
+		defer fh.entry.Unlock()
+		entry = fh.entry.Entry
 	}
 
-	if entry.Extended == nil {
-		entry.Extended = make(map[string][]byte)
+	if code := applyXAttr(entry, input.Flags, attr, data); code != fuse.OK {
+		return code
 	}
-	_, exists := entry.Extended[XATTR_PREFIX+attr]
-	switch input.Flags {
-	case xattr_CREATE:
-		if exists {
-			return fuse.Status(syscall.EEXIST)
-		}
-	case xattr_REPLACE:
-		if !exists {
-			return fuse.ENODATA
-		}
-	}
-
-	// data aliases the FUSE request's pooled input buffer, which is
-	// recycled once this handler returns. Copy before storing so a
-	// later request reusing the buffer cannot corrupt the value.
-	entry.Extended[XATTR_PREFIX+attr] = append([]byte(nil), data...)
 
 	if fh != nil {
 		fh.dirtyMetadata = true
+		return fuse.OK
+	}
+	if path == "" {
+		// removed while open: the remembered entry is all there is to update
+		wfs.rememberRemovedDir(input.NodeId, entry)
 		return fuse.OK
 	}
 
@@ -155,24 +199,26 @@ func (wfs *WFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, dest []
 		return 0, fuse.Status(syscall.ENOTSUP)
 	}
 
-	_, _, entry, status := wfs.maybeReadEntry(header.NodeId)
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
+	_, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
 	if status != fuse.OK {
 		return 0, status
 	}
 	if entry == nil {
 		return 0, fuse.ENOENT
 	}
-	if entry.Extended == nil {
-		return 0, fuse.OK
-	}
-
 	var data []byte
-	for k := range entry.Extended {
-		if strings.HasPrefix(k, XATTR_PREFIX) {
-			data = append(data, k[len(XATTR_PREFIX):]...)
-			data = append(data, 0)
+	func() {
+		unlock, live := lockExtendedForRead(fh, entry)
+		defer unlock()
+		for k := range live.Extended {
+			if strings.HasPrefix(k, XATTR_PREFIX) {
+				data = append(data, k[len(XATTR_PREFIX):]...)
+				data = append(data, 0)
+			}
 		}
-	}
+	}()
 	if len(dest) < len(data) {
 		return uint32(len(data)), fuse.ERANGE
 	}
@@ -192,33 +238,93 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	if len(attr) == 0 {
 		return fuse.EINVAL
 	}
-	path, fh, entry, status := wfs.maybeReadEntry(header.NodeId)
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
+	path, fh, entry, status := wfs.maybeReadEntry(ctx, header.NodeId)
 	if status != fuse.OK {
 		return status
 	}
 	if entry == nil {
 		return fuse.OK
 	}
+	if path != "" {
+		var unlock func()
+		if path, fh, entry, unlock, status = wfs.lockNodePublication(ctx, header.NodeId, path, fh, entry); status != fuse.OK {
+			return status
+		}
+		defer unlock()
+		if entry == nil {
+			return fuse.OK
+		}
+	}
+	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && path != "" {
+		_, code := wfs.saveEntryAttributes(ctx, path, snapshot, 0, func(next *filer_pb.Entry) fuse.Status {
+			return removeXAttr(next, attr)
+		}, func(live, _ *filer_pb.Entry) {
+			delete(live.Extended, XATTR_PREFIX+attr)
+		})
+		return code
+	}
 	if fh != nil {
+		active := wfs.fhLockTable.AcquireLock("xattr", fh.fh, util.ExclusiveLock)
+		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
+		if wfs.shuttingDown.Load() {
+			return fuse.EIO
+		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
+		// Readers take only the LockedEntry lock. Re-read the entry under
+		// it in case SetEntry swapped the pointer since maybeReadEntry.
+		fh.entry.Lock()
+		defer fh.entry.Unlock()
+		entry = fh.entry.Entry
 	}
 
-	if entry.Extended == nil {
-		return fuse.ENOATTR
+	if code := removeXAttr(entry, attr); code != fuse.OK {
+		return code
 	}
-	_, found := entry.Extended[XATTR_PREFIX+attr]
-
-	if !found {
-		return fuse.ENOATTR
-	}
-
-	delete(entry.Extended, XATTR_PREFIX+attr)
 
 	if fh != nil {
 		fh.dirtyMetadata = true
 		return fuse.OK
 	}
+	if path == "" {
+		// removed while open: the remembered entry is all there is to update
+		wfs.rememberRemovedDir(header.NodeId, entry)
+		return fuse.OK
+	}
 
 	return wfs.saveEntry(path, entry)
+}
+
+func removeXAttr(entry *filer_pb.Entry, attr string) fuse.Status {
+	if _, found := entry.Extended[XATTR_PREFIX+attr]; !found {
+		return fuse.ENOATTR
+	}
+	delete(entry.Extended, XATTR_PREFIX+attr)
+	return fuse.OK
+}
+
+func applyXAttr(entry *filer_pb.Entry, flags uint32, attr string, data []byte) fuse.Status {
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	_, exists := entry.Extended[XATTR_PREFIX+attr]
+	switch flags {
+	case xattr_CREATE:
+		if exists {
+			return fuse.Status(syscall.EEXIST)
+		}
+	case xattr_REPLACE:
+		if !exists {
+			return fuse.ENODATA
+		}
+	}
+
+	// data aliases the FUSE request's pooled input buffer, which is
+	// recycled once this handler returns. Copy before storing so a
+	// later request reusing the buffer cannot corrupt the value.
+	entry.Extended[XATTR_PREFIX+attr] = append([]byte(nil), data...)
+
+	return fuse.OK
 }

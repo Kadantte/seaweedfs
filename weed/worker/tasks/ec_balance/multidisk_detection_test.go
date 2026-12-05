@@ -8,6 +8,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/topology"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding/ecbalancer"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 )
 
@@ -48,6 +50,7 @@ func buildMasterTopology(collection string, vid uint32, maxVolPerDisk int, specs
 			ecShards = append(ecShards, &master_pb.VolumeEcShardInformationMessage{
 				Id:          vid,
 				Collection:  collection,
+				FileCount:   1,
 				DiskId:      diskID,
 				EcIndexBits: uint32(bits),
 			})
@@ -331,5 +334,174 @@ func TestResolveReplicaPlacementFallsBackToMasterDefault(t *testing.T) {
 				t.Errorf("config=%q default=%q: applied=%v, want %v", tc.configRP, tc.defaultRP, rp != nil, tc.wantApplied)
 			}
 		})
+	}
+}
+
+// TestBuildBalancerTopologyKeepsSlotRemainder: a node whose single free EC slot
+// spans two physical disks must still offer it. Splitting the slot evenly would
+// floor each disk to zero and exclude the node despite usable capacity.
+func TestBuildBalancerTopologyKeepsSlotRemainder(t *testing.T) {
+	var all uint32
+	for i := 0; i < 14; i++ {
+		all |= 1 << uint(i)
+	}
+	// n2 has one free shard slot: (7-6)*DataShardsCount - 9 = 1, spread over
+	// disks 0 and 1. Volume 200 is collection-filtered out of balancing so only
+	// volume 100 moves.
+	n1 := &master_pb.DataNodeInfo{
+		Id: "n1",
+		DiskInfos: map[string]*master_pb.DiskInfo{"": {
+			Type:           "",
+			MaxVolumeCount: 10,
+			VolumeCount:    1,
+			EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{
+				{Id: 100, FileCount: 1, Collection: "col1", DiskId: 0, EcIndexBits: all},
+			},
+			VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: 90000, DiskId: 0}},
+		}},
+	}
+	n2 := &master_pb.DataNodeInfo{
+		Id: "n2",
+		DiskInfos: map[string]*master_pb.DiskInfo{"": {
+			Type:           "",
+			MaxVolumeCount: 7,
+			VolumeCount:    6,
+			EcShardInfos: []*master_pb.VolumeEcShardInformationMessage{
+				{Id: 200, FileCount: 1, Collection: "other", DiskId: 0, EcIndexBits: 0x1F},
+				{Id: 200, FileCount: 1, Collection: "other", DiskId: 1, EcIndexBits: 0x1E0},
+			},
+			VolumeInfos: []*master_pb.VolumeInformationMessage{
+				{Id: 90001, DiskId: 0}, {Id: 90002, DiskId: 0}, {Id: 90003, DiskId: 0},
+				{Id: 90004, DiskId: 1}, {Id: 90005, DiskId: 1}, {Id: 90006, DiskId: 1},
+			},
+		}},
+	}
+	topoInfo := &master_pb.TopologyInfo{
+		DataCenterInfos: []*master_pb.DataCenterInfo{{
+			Id: "dc1",
+			RackInfos: []*master_pb.RackInfo{
+				{Id: "rack1", DataNodeInfos: []*master_pb.DataNodeInfo{n1}},
+				{Id: "rack2", DataNodeInfos: []*master_pb.DataNodeInfo{n2}},
+			},
+		}},
+	}
+	allowed, err := wildcard.CompileCollectionMatcher("col1")
+	if err != nil {
+		t.Fatalf("CompileCollectionMatcher: %v", err)
+	}
+	topo, _, _ := buildBalancerTopology(topoInfo, NewDefaultConfig(), allowed)
+	moves := ecbalancer.Plan(topo, ecbalancer.Options{ImbalanceThreshold: 0.01})
+	toN2 := 0
+	for _, m := range moves {
+		if m.VolumeID == 100 && m.TargetNode == "n2" {
+			toN2++
+		}
+	}
+	if toN2 != 1 {
+		t.Errorf("volume 100 moves to n2 = %d, want 1 (the node's one free slot divided across two disks must not floor to zero)", toN2)
+	}
+}
+
+// TestEmptyIndexVolumeIsNotMoved: a concentrated volume whose holders all
+// report an empty .ecx gets no moves, since every shard copy of it fails; one
+// holder with needles is enough to keep it balanced.
+func TestEmptyIndexVolumeIsNotMoved(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.ImbalanceThreshold = 0.0
+	specs := []nodeSpec{
+		{id: "n1", rack: "rack1", disks: map[uint32][]int{0: {0, 1, 2}, 1: {3, 4, 5}, 2: {6, 7}, 3: {8, 9}, 4: {10, 11}, 5: {12}}},
+		{id: "n2", rack: "rack2", disks: map[uint32][]int{0: {13}}},
+		{id: "n3", rack: "rack3", disks: map[uint32][]int{}},
+	}
+	withFileCounts := func(fileCount func(node string) uint64) *master_pb.TopologyInfo {
+		topo := buildMasterTopology("col1", 28, 50, specs)
+		for _, rack := range topo.DataCenterInfos[0].RackInfos {
+			for _, dn := range rack.DataNodeInfos {
+				for _, info := range dn.DiskInfos[""].EcShardInfos {
+					info.FileCount = fileCount(dn.Id)
+				}
+			}
+		}
+		return topo
+	}
+
+	empty := withFileCounts(func(string) uint64 { return 0 })
+	if results := runDetection(t, empty, cfg); len(results) != 0 {
+		t.Errorf("moved %d shards of a volume whose every .ecx is empty", len(results))
+	}
+
+	partly := withFileCounts(func(node string) uint64 {
+		if node == "n2" {
+			return 3
+		}
+		return 0
+	})
+	if len(runDetection(t, partly, cfg)) == 0 {
+		t.Error("expected moves for a volume one of whose holders reports needles")
+	}
+}
+
+// TestVolumeWithPlainReplicaIsNotMoved: a concentrated volume that still has a
+// plain replica registered is an encode in progress, so balance leaves its
+// shards to the encoder. A plain volume with the same id in another collection
+// is a different volume and does not hold it back.
+func TestVolumeWithPlainReplicaIsNotMoved(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.ImbalanceThreshold = 0.0
+	specs := []nodeSpec{
+		{id: "n1", rack: "rack1", disks: map[uint32][]int{0: {0, 1, 2}, 1: {3, 4, 5}, 2: {6, 7}, 3: {8, 9}, 4: {10, 11}, 5: {12}}},
+		{id: "n2", rack: "rack2", disks: map[uint32][]int{0: {13}}},
+		{id: "n3", rack: "rack3", disks: map[uint32][]int{}},
+	}
+	withPlainReplica := func(collection string) *master_pb.TopologyInfo {
+		topo := buildMasterTopology("col1", 28, 50, specs)
+		dn := topo.DataCenterInfos[0].RackInfos[2].DataNodeInfos[0]
+		dn.DiskInfos[""].VolumeInfos = append(dn.DiskInfos[""].VolumeInfos, &master_pb.VolumeInformationMessage{Id: 28, Collection: collection})
+		return topo
+	}
+
+	if results := runDetection(t, withPlainReplica("col1"), cfg); len(results) != 0 {
+		t.Errorf("moved %d shards of a volume that still has a plain replica", len(results))
+	}
+	if len(runDetection(t, withPlainReplica("other"), cfg)) == 0 {
+		t.Error("expected moves when the plain volume belongs to another collection")
+	}
+}
+
+// A volume server in maintenance mode refuses shard copies, so balancing never
+// moves a shard to it however empty it is.
+func TestMaintenanceNodeIsNotATarget(t *testing.T) {
+	cfg := NewDefaultConfig()
+	cfg.ImbalanceThreshold = 0.0
+	specs := []nodeSpec{
+		{id: "n1", rack: "rack1", disks: map[uint32][]int{0: {0, 1, 2, 3, 4, 5, 6}, 1: {7, 8, 9, 10, 11, 12, 13}}},
+		{id: "n2", rack: "rack2", disks: map[uint32][]int{}},
+		{id: "n3", rack: "rack3", disks: map[uint32][]int{}},
+	}
+	topoInfo := buildMasterTopology("col1", 28, 50, specs)
+	for _, rack := range topoInfo.DataCenterInfos[0].RackInfos {
+		for _, dn := range rack.DataNodeInfos {
+			if dn.Id == "n2" {
+				dn.Maintenance = true
+			}
+		}
+	}
+	allowed, err := wildcard.CompileCollectionMatcher("col1")
+	if err != nil {
+		t.Fatalf("CompileCollectionMatcher: %v", err)
+	}
+	topo, _, _ := buildBalancerTopology(topoInfo, cfg, allowed)
+	moves := ecbalancer.Plan(topo, ecbalancer.Options{ImbalanceThreshold: 0.0})
+	toN3 := 0
+	for _, m := range moves {
+		if m.TargetNode == "n2" {
+			t.Fatalf("move of shard %d.%d targets n2, which is in maintenance mode", m.VolumeID, m.ShardID)
+		}
+		if m.TargetNode == "n3" {
+			toN3++
+		}
+	}
+	if toN3 == 0 {
+		t.Fatalf("expected shards to spread to n3, got moves %+v", moves)
 	}
 }

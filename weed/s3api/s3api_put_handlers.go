@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
@@ -58,23 +59,13 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 	glog.V(3).Infof("handleSSEKMSEncryption: SSE-KMS request detected, processing encryption")
 
 	// Parse SSE-KMS headers
-	keyID := r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
+	keyID := sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId))
 	bucketKeyEnabled := strings.ToLower(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)) == "true"
 
-	// Build encryption context
 	bucket, object := s3_constants.GetBucketAndObject(r)
-	encryptionContext := BuildEncryptionContext(bucket, object, bucketKeyEnabled)
-
-	// Add any user-provided encryption context
-	if contextHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionContext); contextHeader != "" {
-		userContext, err := parseEncryptionContext(contextHeader)
-		if err != nil {
-			return nil, nil, nil, s3err.ErrInvalidRequest
-		}
-		// Merge user context with default context
-		for k, v := range userContext {
-			encryptionContext[k] = v
-		}
+	encryptionContext, err := buildRequestEncryptionContext(bucket, object, bucketKeyEnabled, r.Header.Get(s3_constants.AmzServerSideEncryptionContext))
+	if err != nil {
+		return nil, nil, nil, s3err.ErrInvalidRequest
 	}
 
 	// Check if a base IV is provided (for multipart uploads)
@@ -105,7 +96,7 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 
 	if encErr != nil {
 		glog.Errorf("handleSSEKMSEncryption: encryption failed: %v", encErr)
-		return nil, nil, nil, s3err.ErrInternalError
+		return nil, nil, nil, MapKMSErrorToS3Error(encErr)
 	}
 	glog.V(3).Infof("handleSSEKMSEncryption: encryption successful, keyID=%s", keyID)
 
@@ -223,6 +214,28 @@ func (s3a *S3ApiServer) handleSSES3Encryption(r *http.Request, dataReader io.Rea
 
 	glog.V(3).Infof("handleSSES3Encryption: prepared SSE-S3 metadata for object")
 	return encryptedReader, sseS3Key, sseS3Metadata, s3err.ErrNone
+}
+
+// storeSSEMetadata records the encryption result on the entry, in the same
+// extended attributes the GET and HEAD handlers read back.
+func storeSSEMetadata(entry *filer_pb.Entry, sseResult *PutToFilerEncryptionResult) {
+	if sseResult == nil {
+		return
+	}
+	if sseResult.CustomerKey != nil && len(sseResult.SSEIV) > 0 {
+		entry.Extended[s3_constants.SeaweedFSSSEIV] = sseResult.SSEIV
+		entry.Extended[s3_constants.AmzServerSideEncryptionCustomerAlgorithm] = []byte(s3_constants.SSEAlgorithmAES256)
+		entry.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5] = []byte(sseResult.CustomerKey.KeyMD5)
+	}
+	if sseResult.SSEKMSKey != nil {
+		entry.Extended[s3_constants.SeaweedFSSSEKMSKey] = sseResult.SSEKMSMetadata
+		entry.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmKMS)
+		entry.Extended[s3_constants.AmzServerSideEncryptionAwsKmsKeyId] = []byte(sseResult.SSEKMSKey.KeyID)
+	}
+	if sseResult.SSES3Key != nil && len(sseResult.SSES3Metadata) > 0 {
+		entry.Extended[s3_constants.SeaweedFSSSES3Key] = sseResult.SSES3Metadata
+		entry.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
+	}
 }
 
 // handleAllSSEEncryption processes all SSE types in sequence and returns the final encrypted reader

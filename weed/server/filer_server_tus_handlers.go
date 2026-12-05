@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -40,7 +41,7 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 
 		var authenticated bool
 		if claims, authenticated = fs.authenticateFilerJwt(r, r.Method != http.MethodHead); !authenticated {
-			writeJsonError(w, r, http.StatusUnauthorized, errors.New("wrong jwt"))
+			fs.writeUnauthorized(w, r)
 			return
 		}
 	}
@@ -99,6 +100,10 @@ func (fs *FilerServer) tusHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := fs.loadTusSessionChunks(ctx, session); err != nil {
 			glog.Errorf("Failed to load TUS session %s chunks: %v", uploadID, err)
+			if !errors.Is(err, filer_pb.ErrNotFound) {
+				http.Error(w, "Failed to load upload state", http.StatusInternalServerError)
+				return
+			}
 			writeTusSessionNotFound(w, r.Method)
 			return
 		}
@@ -478,7 +483,7 @@ func (fs *FilerServer) tusConcatFinalHandler(w http.ResponseWriter, r *http.Requ
 	// The chunks now belong to the final entry, so remove only the partials'
 	// session metadata.
 	for _, partial := range partials {
-		if err := fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(fs.tusSessionPath(partial.ID)), true, false, false, false, nil, 0); err != nil {
+		if err := fs.filer.DeleteEntryMetaAndData(ctx, util.FullPath(fs.tusSessionPath(partial.ID)), true, false, false, false, nil, time.Time{}); err != nil {
 			glog.V(1).Infof("Failed to cleanup TUS partial session %s: %v", partial.ID, err)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
@@ -95,7 +96,7 @@ type movingSink struct {
 
 var _ sink.EntryMover = (*movingSink)(nil)
 
-func (s *movingSink) MoveEntry(oldKey, newKey string, newEntry *filer_pb.Entry, signatures []int32) error {
+func (s *movingSink) MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_pb.Entry, signatures []int32) error {
 	s.moveCalls = append(s.moveCalls, moveCall{oldKey: oldKey, newKey: newKey})
 	s.ordered = append(s.ordered, "move")
 	return nil
@@ -407,5 +408,75 @@ func TestReplicateRenameFromExcludedDirBecomesCreate(t *testing.T) {
 	}
 	if len(s.deleteCalls) != 0 || len(s.updateCalls) != 0 {
 		t.Fatalf("unexpected delete/update calls: deletes=%+v updates=%+v", s.deleteCalls, s.updateCalls)
+	}
+}
+
+type keepingSink struct {
+	*recordingSink
+	keepCalls []deleteCall
+}
+
+var _ sink.MetadataOnlyDeleter = (*keepingSink)(nil)
+
+func (s *keepingSink) DeleteEntryKeepingRemoteObject(key string, isDirectory, deleteIncludeChunks bool, signatures []int32) error {
+	s.keepCalls = append(s.keepCalls, deleteCall{key: key, isDirectory: isDirectory})
+	return nil
+}
+
+func TestReplicateMetadataOnlyDeleteKeepsTheRemoteObject(t *testing.T) {
+	s := &keepingSink{recordingSink: &recordingSink{name: "filer", sinkToDirectory: "/dest"}}
+	r := &Replicator{sink: s, source: &source.FilerSource{Dir: "/source"}}
+	deleteOf := func(name string, extended map[string][]byte) *filer_pb.EventNotification {
+		return &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}, Extended: extended}}
+	}
+
+	if err := r.Replicate(context.Background(), "/source/dir/kept.bin", deleteOf("kept.bin", map[string][]byte{filer.ExtKeepRemoteObjectKey: []byte("true")})); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Replicate(context.Background(), "/source/dir/gone.bin", deleteOf("gone.bin", nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(s.keepCalls) != 1 || s.keepCalls[0].key != "/dest/dir/kept.bin" {
+		t.Fatalf("metadata-only deletes = %+v, want /dest/dir/kept.bin", s.keepCalls)
+	}
+	if len(s.deleteCalls) != 1 || s.deleteCalls[0].key != "/dest/dir/gone.bin" {
+		t.Fatalf("ordinary deletes = %+v, want /dest/dir/gone.bin", s.deleteCalls)
+	}
+}
+
+type versionedSink struct {
+	*recordingSink
+	versionCalls []*filer_pb.Entry
+}
+
+var _ sink.VersionedDeleter = (*versionedSink)(nil)
+
+func (s *versionedSink) DeleteEntryVersion(key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks bool, signatures []int32) error {
+	s.versionCalls = append(s.versionCalls, oldEntry)
+	return s.DeleteEntry(key, oldEntry.IsDirectory, deleteIncludeChunks, signatures)
+}
+
+func TestReplicateDeletesHandTheDeletedVersionToTheSink(t *testing.T) {
+	s := &versionedSink{recordingSink: &recordingSink{name: "local", sinkToDirectory: "/dest"}}
+	r := &Replicator{sink: s, source: &source.FilerSource{Dir: "/source"}}
+	deleted := &filer_pb.Entry{Name: "gone.bin", CommitTsNs: 100, Attributes: &filer_pb.FuseAttributes{}}
+	if err := r.Replicate(context.Background(), "/source/dir/gone.bin", &filer_pb.EventNotification{OldEntry: deleted}); err != nil {
+		t.Fatal(err)
+	}
+	renamed := &filer_pb.Entry{Name: "old.bin", CommitTsNs: 200, Attributes: &filer_pb.FuseAttributes{}}
+	if err := r.Replicate(context.Background(), "/source/dir/old.bin", &filer_pb.EventNotification{
+		OldEntry:      renamed,
+		NewEntry:      &filer_pb.Entry{Name: "new.bin", Attributes: &filer_pb.FuseAttributes{}},
+		NewParentPath: "/source/dir",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(s.versionCalls) != 2 || s.versionCalls[0] != deleted || s.versionCalls[1] != renamed {
+		t.Fatalf("versioned deletes = %v, want the deleted and the renamed entries", s.versionCalls)
+	}
+	if len(s.deleteCalls) != 2 || s.deleteCalls[0].key != "/dest/dir/gone.bin" || s.deleteCalls[1].key != "/dest/dir/old.bin" {
+		t.Fatalf("deletes = %+v", s.deleteCalls)
 	}
 }

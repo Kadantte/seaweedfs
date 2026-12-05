@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -536,8 +537,7 @@ func startFakeCacheFiler(t *testing.T, impl *fakeCacheFiler) pb.ServerAddress {
 	filer_pb.RegisterSeaweedFilerServer(srv, impl)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
-	port := lis.Addr().(*net.TCPAddr).Port
-	return pb.ServerAddress(fmt.Sprintf("127.0.0.1:1.%d", port))
+	return fakeFilerAddress(lis)
 }
 
 func newRemoteCacheTestServer(filerAddr pb.ServerAddress) *S3ApiServer {
@@ -589,8 +589,9 @@ func TestCacheRemoteObjectForStreamingCached(t *testing.T) {
 		cache: func(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
 			return &filer_pb.CacheRemoteObjectToLocalClusterResponse{
 				Entry: &filer_pb.Entry{
-					Name:   req.Name,
-					Chunks: []*filer_pb.FileChunk{{FileId: "1,abc", Size: 100, Offset: 0}},
+					Name:        req.Name,
+					RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100},
+					Chunks:      []*filer_pb.FileChunk{{FileId: "1,abc", Size: 100, Offset: 0}},
 				},
 			}, nil
 		},
@@ -604,12 +605,64 @@ func TestCacheRemoteObjectForStreamingCached(t *testing.T) {
 	assert.Len(t, got.GetChunks(), 1)
 }
 
+// TestCacheRemoteObjectForCopyStaleGeneration pins that a cache response for a
+// different generation of the key is rejected rather than swapped in as the
+// authorized copy source.
+func TestCacheRemoteObjectForCopyStaleGeneration(t *testing.T) {
+	filerAddr := startFakeCacheFiler(t, &fakeCacheFiler{
+		cache: func(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
+			return &filer_pb.CacheRemoteObjectToLocalClusterResponse{
+				Entry: &filer_pb.Entry{
+					Name:        req.Name,
+					RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100, RemoteETag: "stale"},
+					Chunks:      []*filer_pb.FileChunk{{FileId: "1,abc", Size: 100, Offset: 0}},
+				},
+			}, nil
+		},
+	})
+	s3a := newRemoteCacheTestServer(filerAddr)
+
+	got := s3a.cacheRemoteObjectForCopy(context.Background(),
+		&filer_pb.Entry{Name: "obj.bin", RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100, RemoteETag: "fresh"}},
+		"mybucket", "obj.bin", "")
+	assert.Nil(t, got, "a different generation must not replace the resolved source")
+}
+
+// TestS3VersionedReadRejectsStaleCacheFill pins that a versioned GET does not
+// stream a cached entry from a different generation of the object.
+func TestS3VersionedReadRejectsStaleCacheFill(t *testing.T) {
+	filerAddr := startFakeCacheFiler(t, &fakeCacheFiler{
+		cache: func(ctx context.Context, req *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
+			return &filer_pb.CacheRemoteObjectToLocalClusterResponse{
+				Entry: &filer_pb.Entry{
+					Name:        req.Name,
+					RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100, RemoteETag: "stale"},
+					Chunks:      []*filer_pb.FileChunk{{FileId: "1,abc", Size: 100, Offset: 0}},
+				},
+			}, nil
+		},
+	})
+	s3a := newRemoteCacheTestServer(filerAddr)
+
+	entry := &filer_pb.Entry{
+		Name:        "obj.bin",
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 100},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 100, RemoteETag: "fresh"},
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/mybucket/obj.bin", nil)
+	err := s3a.streamFromVolumeServers(w, r, entry, "", "mybucket", "obj.bin", "v123")
+	require.Error(t, err)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+}
+
 // fakeStreamRemoteClient records the ReadFileAsStream call and serves from an
 // in-memory byte slice. The embedded nil interface panics on any other call.
 type fakeStreamRemoteClient struct {
 	remote_storage.RemoteStorageClient
 	data      []byte
 	stat      *filer_pb.RemoteEntry // what the remote reports now; defaults to matching data
+	openErr   error
 	gotLoc    *remote_pb.RemoteStorageLocation
 	gotOffset int64
 	gotSize   int64
@@ -624,6 +677,9 @@ func (c *fakeStreamRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) 
 
 func (c *fakeStreamRemoteClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (io.ReadCloser, error) {
 	c.gotLoc, c.gotOffset, c.gotSize = loc, offset, size
+	if c.openErr != nil {
+		return nil, c.openErr
+	}
 	end := min(offset+size, int64(len(c.data)))
 	return io.NopCloser(bytes.NewReader(c.data[offset:end])), nil
 }
@@ -637,10 +693,14 @@ func (m *fakeStreamRemoteMaker) HasBucket() bool { return true }
 
 // startStreamThroughFiler serves a filer whose cache RPC always fails with
 // cacheErr and whose /etc/remote mounts /buckets/mybucket on a fake origin.
-func startStreamThroughFiler(t *testing.T, remoteName string, cacheErr error) pb.ServerAddress {
+func startStreamThroughFiler(t *testing.T, remoteName string, cacheErr error, mountOpts ...func(*remote_pb.RemoteStorageLocation)) pb.ServerAddress {
+	mount := &remote_pb.RemoteStorageLocation{Name: remoteName, Bucket: "origin-bucket", Path: "/data"}
+	for _, opt := range mountOpts {
+		opt(mount)
+	}
 	mappingBytes, err := proto.Marshal(&remote_pb.RemoteStorageMapping{
 		Mappings: map[string]*remote_pb.RemoteStorageLocation{
-			"/buckets/mybucket": {Name: remoteName, Bucket: "origin-bucket", Path: "/data"},
+			"/buckets/mybucket": mount,
 		},
 	})
 	require.NoError(t, err)
@@ -767,6 +827,41 @@ func TestS3ColdReadStreamsFromOrigin(t *testing.T) {
 		assert.Equal(t, content, w.Body.Bytes())
 	})
 
+	t.Run("mount with a zero cache wait never asks the cache", func(t *testing.T) {
+		originClient := &fakeStreamRemoteClient{data: content}
+		remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: originClient}
+		defer func() {
+			remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: client}
+		}()
+		// a consulted cache would 404 this read, so a 200 proves it was skipped
+		s3a := newRemoteCacheTestServer(startStreamThroughFiler(t, "faketest-nowait", status.Error(codes.NotFound, "entry vanished"), func(loc *remote_pb.RemoteStorageLocation) {
+			loc.CacheWaitMs = proto.Int32(0)
+		}))
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+
+		err := s3a.streamFromVolumeServers(w, r, entry(), "", "mybucket", "dir/obj.bin", "")
+
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, content, w.Body.Bytes())
+		require.NotNil(t, originClient.gotLoc, "must read from the origin")
+	})
+
+	t.Run("zero cache wait still caches a version-specific read", func(t *testing.T) {
+		// the version has no origin key, so the cache stays its only source
+		s3a := newRemoteCacheTestServer(startStreamThroughFiler(t, "faketest-nowait-versioned", status.Error(codes.NotFound, "entry vanished"), func(loc *remote_pb.RemoteStorageLocation) {
+			loc.CacheWaitMs = proto.Int32(0)
+		}))
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin?versionId=v123", nil)
+
+		err := s3a.streamFromVolumeServers(w, r, entry(), "", "mybucket", "dir/obj.bin", "v123")
+
+		require.Error(t, err)
+		assert.Equal(t, http.StatusNotFound, w.Code)
+	})
+
 	t.Run("entry not found stays 404", func(t *testing.T) {
 		notFoundForms := map[string]error{
 			"canonical status": status.Error(codes.NotFound, "entry vanished"),
@@ -787,4 +882,41 @@ func TestS3ColdReadStreamsFromOrigin(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestS3ReadOfObjectGoneFromRemote pins NoSuchKey for a remote-only entry whose
+// remote object was deleted outside the filer, whether the filer's cache or the
+// gateway's origin fallback learns it.
+func TestS3ReadOfObjectGoneFromRemote(t *testing.T) {
+	entry := &filer_pb.Entry{
+		Name:        "obj.bin",
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 10},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 10},
+	}
+	noWait := func(loc *remote_pb.RemoteStorageLocation) { loc.CacheWaitMs = proto.Int32(0) }
+	tests := []struct {
+		name       string
+		cacheErr   error
+		originErr  error
+		mountOpts  []func(*remote_pb.RemoteStorageLocation)
+		wantStatus int
+	}{
+		{"cache reports it gone", status.Error(codes.NotFound, "remote object not found"), remote_storage.ErrRemoteObjectNotFound, nil, http.StatusNotFound},
+		{"cache still filling, origin reports it gone", stillCachingErr, remote_storage.ErrRemoteObjectNotFound, nil, http.StatusNotFound},
+		{"zero cache wait, origin reports it gone", nil, remote_storage.ErrRemoteObjectNotFound, []func(*remote_pb.RemoteStorageLocation){noWait}, http.StatusNotFound},
+		{"origin denied", status.Error(codes.Internal, "assign: no free volumes"), errors.New("googleapi: Error 403: forbidden"), nil, http.StatusInternalServerError},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prev := remote_storage.RemoteStorageClientMakers["faketest"]
+			remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: &fakeStreamRemoteClient{openErr: tt.originErr}}
+			t.Cleanup(func() { remote_storage.RemoteStorageClientMakers["faketest"] = prev })
+			s3a := newRemoteCacheTestServer(startStreamThroughFiler(t, fmt.Sprintf("faketest-gone-%d", i), tt.cacheErr, tt.mountOpts...))
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+
+			require.Error(t, s3a.streamFromVolumeServers(w, r, entry, "", "mybucket", "dir/obj.bin", ""))
+			assert.Equal(t, tt.wantStatus, w.Code)
+		})
+	}
 }

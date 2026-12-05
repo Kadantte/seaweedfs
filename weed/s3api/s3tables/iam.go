@@ -49,7 +49,8 @@ func (h *S3TablesHandler) shouldUseIAM(r *http.Request, identityActions, identit
 }
 
 // defaultAllowFor reports whether the open-by-default fallback applies: only for
-// trusted tooling or unauthenticated/anonymous access. An authenticated principal
+// trusted tooling or when no principal was resolved at all. A resolved identity
+// — the configured anonymous identity included — is scoped by its grant and
 // must pass an explicit check.
 func (h *S3TablesHandler) defaultAllowFor(r *http.Request) bool {
 	if h.trusted {
@@ -60,10 +61,7 @@ func (h *S3TablesHandler) defaultAllowFor(r *http.Request) bool {
 	}
 	// The Manager path forwards only the identity name, so a name alone (no
 	// identity object) still counts as an authenticated principal.
-	if s3_constants.GetIdentityFromContext(r) == nil && s3_constants.GetIdentityNameFromContext(r) == "" {
-		return true
-	}
-	return isAnonymousIdentity(r)
+	return s3_constants.GetIdentityFromContext(r) == nil && s3_constants.GetIdentityNameFromContext(r) == ""
 }
 
 func isAnonymousIdentity(r *http.Request) bool {
@@ -97,6 +95,9 @@ func hasSessionToken(r *http.Request) bool {
 }
 
 func extractSessionToken(r *http.Request) string {
+	if s3_constants.IsSessionTokenIgnored(r.Context()) {
+		return ""
+	}
 	if token := r.Header.Get(s3_constants.SeaweedFSSessionTokenHeader); token != "" {
 		return token
 	}
@@ -106,7 +107,7 @@ func extractSessionToken(r *http.Request) string {
 	return r.URL.Query().Get("X-Amz-Security-Token")
 }
 
-func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, resources ...string) (bool, error) {
+func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyNames []string, action string, requestTags map[string]string, resources ...string) (bool, error) {
 	if h.iamAuthorizer == nil {
 		err := fmt.Errorf("nil iamAuthorizer in authorizeIAMAction")
 		glog.V(2).Infof("S3Tables: %v", err)
@@ -126,7 +127,7 @@ func (h *S3TablesHandler) authorizeIAMAction(r *http.Request, identityPolicyName
 
 	sessionToken := extractSessionToken(r)
 
-	requestContext := buildIAMRequestContext(r, getIdentityClaims(r))
+	requestContext := buildIAMRequestContext(r, getIdentityClaims(r), requestTags)
 	policyNames := identityPolicyNames
 	if len(policyNames) == 0 {
 		policyNames = getIdentityPolicyNames(r)
@@ -229,8 +230,14 @@ func getIdentityClaims(r *http.Request) map[string]interface{} {
 	return claims
 }
 
-func buildIAMRequestContext(r *http.Request, claims map[string]interface{}) map[string]interface{} {
+func buildIAMRequestContext(r *http.Request, claims map[string]interface{}, requestTags map[string]string) map[string]interface{} {
 	ctx := make(map[string]interface{})
+	for key, value := range requestTags {
+		ctx["aws:RequestTag/"+key] = value
+	}
+	if keys := mapKeys(requestTags); len(keys) > 0 {
+		ctx["aws:TagKeys"] = keys
+	}
 	if ua := r.Header.Get("User-Agent"); ua != "" {
 		ctx["userAgent"] = ua
 	}

@@ -5,6 +5,9 @@ const (
 	ExtAmzOwnerKey              = "Seaweed-X-Amz-Owner"
 	ExtAmzAclKey                = "Seaweed-X-Amz-Acl"
 	ExtOwnershipKey             = "Seaweed-X-Amz-Ownership"
+	ExtOwnershipDeletedKey      = "Seaweed-X-Amz-Ownership-Deleted"
+	ExtDefaultStorageClassKey   = "Seaweed-X-Amz-Default-Storage-Class"
+	ExtPublicAccessBlockKey     = "Seaweed-X-Amz-Public-Access-Block"
 	ExtVersioningKey            = "Seaweed-X-Amz-Versioning"
 	ExtVersionIdKey             = "Seaweed-X-Amz-Version-Id"
 	ExtDeleteMarkerKey          = "Seaweed-X-Amz-Delete-Marker"
@@ -41,6 +44,9 @@ const (
 	// removed or lengthened) the way worker-driven expiration does.
 	ExtLifecycleTtlFastPathKey = "Seaweed-X-Amz-Lifecycle-Ttl-Fast-Path"
 
+	// The bucket's notification configuration, the XML exactly as it was PUT.
+	ExtNotificationConfigurationKey = "Seaweed-X-Amz-Notification-Configuration"
+
 	// S3 checksum storage keys (use x-seaweedfs- prefix to avoid leaking in generic header loop)
 	ExtChecksumAlgorithm = "x-seaweedfs-checksum-algorithm"
 	ExtChecksumValue     = "x-seaweedfs-checksum-value"
@@ -48,6 +54,10 @@ const (
 
 	// Bucket Policy
 	ExtBucketPolicyKey = "Seaweed-X-Amz-Bucket-Policy"
+
+	// Every attribute the s3tables catalog stores on a table bucket, namespace,
+	// table or view directory entry starts with this.
+	ExtS3TablesPrefix = "s3tables."
 
 	// Object Retention and Legal Hold
 	ExtObjectLockModeKey     = "Seaweed-X-Amz-Object-Lock-Mode"

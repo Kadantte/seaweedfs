@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,6 +95,7 @@ type STSService struct {
 	providers            map[string]providers.IdentityProvider
 	issuerToProvider     map[string]providers.IdentityProvider // Efficient issuer-based provider lookup
 	tokenGenerator       *TokenGenerator
+	credGenerator        *CredentialGenerator
 	trustPolicyValidator TrustPolicyValidator // Interface for trust policy validation
 
 	// iamManagedOIDCMu guards iamManagedOIDCByIssuer. The map is the live view
@@ -126,6 +128,11 @@ type ScopedOIDCProvider struct {
 // This keeps the underlying field unexported while still allowing read-only access.
 func (s *STSService) GetTokenGenerator() *TokenGenerator {
 	return s.tokenGenerator
+}
+
+// GetCredentialGenerator returns the credential generator used by the STS service.
+func (s *STSService) GetCredentialGenerator() *CredentialGenerator {
+	return s.credGenerator
 }
 
 // STSConfig holds STS service configuration
@@ -181,6 +188,11 @@ type AssumeRoleWithWebIdentityRequest struct {
 
 	// Policy is an optional session policy (optional)
 	Policy *string `json:"Policy,omitempty"`
+
+	// RoleId is the assumed role's unique ID, set by the IAM manager after it
+	// resolves the role. It is embedded in the session so the session is bound
+	// to this role and not to whatever role later holds the same name.
+	RoleId string `json:"-"`
 }
 
 // AssumeRoleWithCredentialsRequest represents a request to assume role with username/password
@@ -205,6 +217,9 @@ type AssumeRoleWithCredentialsRequest struct {
 
 	// Policy is an optional session policy (optional)
 	Policy *string `json:"Policy,omitempty"`
+
+	// RoleId is set by the IAM manager; see AssumeRoleWithWebIdentityRequest.
+	RoleId string `json:"-"`
 }
 
 // AssumeRoleResponse represents the response from assume role operations
@@ -298,6 +313,24 @@ type SessionInfo struct {
 
 	// ParentUser is the stable hashed identity (sub+iss) derived at federation time.
 	ParentUser string `json:"parentUser,omitempty"`
+
+	// RoleId is the unique ID of the role the session was issued for; empty
+	// for sessions issued before role IDs were recorded.
+	RoleId string `json:"roleId,omitempty"`
+
+	// SourceAccessKeyId is the access key the session was minted for, when the
+	// minting service recorded it (AssumeRoleForPrincipal).
+	SourceAccessKeyId string `json:"sourceAccessKeyId,omitempty"`
+
+	// BoundAccessKeyId is the stored credential the session is bound to, when
+	// the minting service recorded one (AssumeRoleForPrincipal). A legacy
+	// SourceAccessKeyId is never treated as a binding.
+	BoundAccessKeyId string `json:"boundAccessKeyId,omitempty"`
+
+	// BoundAccessKeyFingerprint identifies the credential instance the
+	// session is bound to, so a key re-created under the same id does not
+	// match.
+	BoundAccessKeyFingerprint string `json:"boundAccessKeyFingerprint,omitempty"`
 }
 
 // NewSTSService creates a new STS service
@@ -325,6 +358,7 @@ func (s *STSService) Initialize(config *STSConfig) error {
 
 	// Initialize token generator for stateless JWT operations
 	s.tokenGenerator = NewTokenGenerator(config.SigningKey, config.Issuer)
+	s.credGenerator = NewCredentialGenerator(config.SigningKey)
 
 	// Load identity providers from configuration
 	if err := s.loadProvidersFromConfig(config); err != nil {
@@ -591,14 +625,16 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 	// claim-mode the IDP is the sole authority for both authentication and
 	// authorization, so there is no role definition to consult.
 	if !claimMode {
+		if roleMappingRefuses(provider, request.RoleArn, externalIdentity) {
+			return nil, fmt.Errorf("role assumption denied: the provider's role mapping does not assign %s to this token", request.RoleArn)
+		}
 		if err := s.validateRoleAssumptionForWebIdentity(ctx, request.RoleArn, request.WebIdentityToken, request.DurationSeconds); err != nil {
 			return nil, fmt.Errorf("role assumption denied: %w", err)
 		}
 	}
 
-	// 4. Calculate session duration, capping at the source token's expiration
-	// This ensures sessions from short-lived tokens (e.g., GitLab CI job tokens) don't outlive their source
-	sessionDuration := s.calculateSessionDuration(request.DurationSeconds, externalIdentity.TokenExpiration)
+	// 4. Calculate session duration
+	sessionDuration := s.CalculateSessionDuration(request.DurationSeconds)
 	expiresAt := time.Now().Add(sessionDuration)
 
 	// 5. Generate session ID and credentials
@@ -607,8 +643,7 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		return nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	credGenerator := NewCredentialGenerator()
-	credentials, err := credGenerator.GenerateTemporaryCredentials(sessionId, expiresAt)
+	credentials, err := s.credGenerator.GenerateTemporaryCredentials(sessionId, expiresAt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate credentials: %w", err)
 	}
@@ -668,6 +703,8 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 		// Surface as aws:userid so policies can reference it directly without
 		// caring about token-rotation churn.
 		requestContext["aws:userid"] = parentUser
+	} else {
+		delete(requestContext, "aws:userid")
 	}
 
 	// Surface principal session tags as aws:PrincipalTag/<key>. The OIDC
@@ -683,6 +720,7 @@ func (s *STSService) AssumeRoleWithWebIdentity(ctx context.Context, request *Ass
 	sessionClaims := NewSTSSessionClaims(sessionId, s.Config.Issuer, expiresAt).
 		WithSessionName(request.RoleSessionName).
 		WithRoleInfo(effectiveRoleArn, assumedRoleUser.Arn, assumedRoleUser.Arn).
+		WithRoleId(request.RoleId).
 		WithIdentityProvider(provider.Name(), externalIdentity.UserID, externalIdentity.Issuer).
 		WithMaxDuration(sessionDuration).
 		WithRequestContext(requestContext)
@@ -754,27 +792,34 @@ func (s *STSService) AssumeRoleWithCredentials(ctx context.Context, request *Ass
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 
-	// 4-7. Mint the session. For credential-based auth there is no source token
-	// with an expiration to cap the duration against.
-	return s.issueSession(request.RoleArn, request.RoleSessionName, sessionPolicy,
-		request.DurationSeconds, nil, provider.Name(), externalIdentity.UserID)
+	// 4-7. Mint the session
+	return s.issueSession(request.RoleArn, request.RoleId, request.RoleSessionName, sessionPolicy,
+		request.DurationSeconds, time.Time{}, provider.Name(), externalIdentity.UserID)
 }
 
 // issueSession mints temporary credentials and the self-contained JWT that
-// carries the whole session, shared by every assume-role entry point.
-func (s *STSService) issueSession(roleArn, roleSessionName, sessionPolicy string,
-	durationSeconds *int64, tokenExpiration *time.Time, providerName, subject string) (*AssumeRoleResponse, error) {
+// carries the whole session, shared by every assume-role entry point. A
+// non-zero notAfter caps the session's expiry.
+func (s *STSService) issueSession(roleArn, roleId, roleSessionName, sessionPolicy string,
+	durationSeconds *int64, notAfter time.Time, providerName, subject string, options ...func(*STSSessionClaims)) (*AssumeRoleResponse, error) {
 
-	sessionDuration := s.calculateSessionDuration(durationSeconds, tokenExpiration)
-	expiresAt := time.Now().Add(sessionDuration)
+	sessionDuration := s.CalculateSessionDuration(durationSeconds)
+	now := time.Now()
+	expiresAt := now.Add(sessionDuration)
+	if !notAfter.IsZero() && expiresAt.After(notAfter) {
+		if !notAfter.After(now) {
+			return nil, fmt.Errorf("session would expire at %s, before it starts", notAfter.UTC().Format(time.RFC3339))
+		}
+		expiresAt = notAfter
+		sessionDuration = notAfter.Sub(now)
+	}
 
 	sessionId, err := GenerateSessionId()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate session ID: %w", err)
 	}
 
-	credGenerator := NewCredentialGenerator()
-	tempCredentials, err := credGenerator.GenerateTemporaryCredentials(sessionId, expiresAt)
+	tempCredentials, err := s.credGenerator.GenerateTemporaryCredentials(sessionId, expiresAt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate credentials: %w", err)
 	}
@@ -788,10 +833,14 @@ func (s *STSService) issueSession(roleArn, roleSessionName, sessionPolicy string
 	sessionClaims := NewSTSSessionClaims(sessionId, s.Config.Issuer, expiresAt).
 		WithSessionName(roleSessionName).
 		WithRoleInfo(roleArn, assumedRoleUser.Arn, assumedRoleUser.Arn).
+		WithRoleId(roleId).
 		WithIdentityProvider(providerName, subject, "").
 		WithMaxDuration(sessionDuration)
 	if sessionPolicy != "" {
 		sessionClaims.WithSessionPolicy(sessionPolicy)
+	}
+	for _, option := range options {
+		option(sessionClaims)
 	}
 
 	jwtToken, err := s.tokenGenerator.GenerateJWTWithClaims(sessionClaims)
@@ -809,12 +858,34 @@ func (s *STSService) issueSession(roleArn, roleSessionName, sessionPolicy string
 // validateSessionDurationSeconds bounds a requested session lifetime the way
 // AWS STS does. Every assume-role entry point runs it, so a duration that came
 // from configuration is checked the same as one from a request.
-func validateSessionDurationSeconds(durationSeconds *int64) error {
+func (s *STSService) validateSessionDurationSeconds(durationSeconds *int64) error {
+	return s.validateSessionDurationSecondsAtLeast(durationSeconds, MinSessionDurationSeconds)
+}
+
+// MinSessionDurationSeconds is the shortest session any STS action grants, as
+// in AWS. Only a SeaweedFS service minting a session for a caller it has
+// already authorized (AssumeRoleForPrincipal) may ask for a lower floor.
+const MinSessionDurationSeconds int64 = 900
+
+// validateSessionDurationSecondsAtLeast is validateSessionDurationSeconds with
+// an explicit floor. A floor outside (0, MinSessionDurationSeconds] is the
+// default floor: it can only lower the bound, never raise it.
+func (s *STSService) validateSessionDurationSecondsAtLeast(durationSeconds *int64, minSeconds int64) error {
 	if durationSeconds == nil {
 		return nil
 	}
-	if *durationSeconds < 900 || *durationSeconds > 43200 { // 15min to 12 hours
-		return fmt.Errorf("DurationSeconds must be between 900 and 43200 seconds")
+	if minSeconds <= 0 || minSeconds > MinSessionDurationSeconds {
+		minSeconds = MinSessionDurationSeconds
+	}
+	maxSec := int64(DefaultMaxSessionLength)
+	if s.Config != nil && s.Config.MaxSessionLength.Duration > 0 {
+		configuredMax := int64(s.Config.MaxSessionLength.Duration / time.Second)
+		if configuredMax >= MinSessionDurationSeconds {
+			maxSec = configuredMax
+		}
+	}
+	if *durationSeconds < minSeconds || *durationSeconds > maxSec {
+		return fmt.Errorf("DurationSeconds must be between %d and %d seconds", minSeconds, maxSec)
 	}
 	return nil
 }
@@ -839,6 +910,28 @@ type AssumeRoleForPrincipalRequest struct {
 
 	// DurationSeconds requests a session lifetime.
 	DurationSeconds *int64
+
+	// MinDurationSeconds lowers the floor DurationSeconds is checked against
+	// for this request only (the Iceberg catalog's vend, whose floor is its
+	// own setting). Zero, negative, or above MinSessionDurationSeconds keeps
+	// the default floor; no other STS action has this field.
+	MinDurationSeconds int64
+
+	// SourceAccessKeyId optionally records the access key the caller
+	// authenticated with, so the session can be tied to that key.
+	SourceAccessKeyId string
+
+	// BoundAccessKeyId binds the session to a stored credential: the session
+	// ends when that key is gone. Distinct from SourceAccessKeyId, which is
+	// audit-only on sessions minted before the binding existed.
+	BoundAccessKeyId string
+
+	// BoundAccessKeyFingerprint identifies the bound credential instance.
+	BoundAccessKeyFingerprint string
+
+	// NotAfter, when set, is the latest the session may expire, such as when
+	// the caller's own credential does.
+	NotAfter time.Time
 }
 
 // AssumeRoleForPrincipal issues session credentials for a caller that a
@@ -859,7 +952,7 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 	if request.Principal == "" {
 		return nil, fmt.Errorf("principal cannot be empty")
 	}
-	if err := validateSessionDurationSeconds(request.DurationSeconds); err != nil {
+	if err := s.validateSessionDurationSecondsAtLeast(request.DurationSeconds, request.MinDurationSeconds); err != nil {
 		return nil, fmt.Errorf("invalid request: %w", err)
 	}
 
@@ -881,8 +974,14 @@ func (s *STSService) AssumeRoleForPrincipal(ctx context.Context, request *Assume
 		return nil, fmt.Errorf("role assumption denied: %w", err)
 	}
 
-	return s.issueSession(request.RoleArn, request.RoleSessionName, sessionPolicy,
-		request.DurationSeconds, nil, request.ProviderName, request.Principal)
+	// Iceberg credential vending resolves no role definition, so its sessions
+	// carry no role ID and stay bound by name.
+	return s.issueSession(request.RoleArn, "", request.RoleSessionName, sessionPolicy,
+		request.DurationSeconds, request.NotAfter, request.ProviderName, request.Principal,
+		func(c *STSSessionClaims) {
+			c.WithSourceAccessKeyId(request.SourceAccessKeyId)
+			c.WithBoundAccessKey(request.BoundAccessKeyId, request.BoundAccessKeyFingerprint)
+		})
 }
 
 // ValidateSessionToken validates a session token and returns session information
@@ -904,7 +1003,7 @@ func (s *STSService) ValidateSessionToken(ctx context.Context, sessionToken stri
 
 	// Convert JWT claims back to SessionInfo
 	// All session information is embedded in the JWT token itself
-	return claims.ToSessionInfo(), nil
+	return claims.ToSessionInfo(s.credGenerator), nil
 }
 
 // NOTE: Session revocation is not supported in the stateless JWT design.
@@ -937,7 +1036,7 @@ func (s *STSService) validateAssumeRoleWithWebIdentityRequest(request *AssumeRol
 		return fmt.Errorf("RoleSessionName is required")
 	}
 
-	return validateSessionDurationSeconds(request.DurationSeconds)
+	return s.validateSessionDurationSeconds(request.DurationSeconds)
 }
 
 // validateWebIdentityToken validates the web identity token with strict issuer-to-provider mapping
@@ -1032,6 +1131,34 @@ func (s *STSService) extractIssuerFromJWT(token string) (string, error) {
 	return issuer, nil
 }
 
+// roleMappingRefuses reports whether the provider's role mapping names the
+// role and did not map this identity to it, the role set Bearer auth uses.
+// Roles the mapping does not name are left to the trust policy.
+func roleMappingRefuses(provider providers.IdentityProvider, roleArn string, identity *providers.ExternalIdentity) bool {
+	p, ok := provider.(interface{ GetRoleMapping() *providers.RoleMapping })
+	if !ok {
+		return false
+	}
+	mapping := p.GetRoleMapping()
+	roleName := utils.ExtractRoleNameFromArn(roleArn)
+	if mapping == nil || roleName == "" {
+		return false
+	}
+	named := utils.ExtractRoleNameFromArn(strings.TrimSpace(mapping.DefaultRole)) == roleName
+	for _, rule := range mapping.Rules {
+		named = named || utils.ExtractRoleNameFromArn(strings.TrimSpace(rule.Role)) == roleName
+	}
+	if !named {
+		return false
+	}
+	for _, mapped := range identity.MappedRoles {
+		if utils.ExtractRoleNameFromArn(strings.TrimSpace(mapped)) == roleName {
+			return false
+		}
+	}
+	return true
+}
+
 // validateRoleAssumptionForWebIdentity validates role assumption for web identity tokens
 // This method performs complete trust policy validation to prevent unauthorized role assumptions
 func (s *STSService) validateRoleAssumptionForWebIdentity(ctx context.Context, roleArn string, webIdentityToken string, durationSeconds *int64) error {
@@ -1110,32 +1237,16 @@ func (s *STSService) validateRoleAssumptionForCredentials(ctx context.Context, r
 	return nil
 }
 
-// calculateSessionDuration calculates the session duration, respecting the source token's expiration
-// If the incoming web identity token has an exp claim, the session duration is capped to not exceed it
-// This ensures that sessions from short-lived tokens (e.g., GitLab CI job tokens) don't outlive their source
-func (s *STSService) calculateSessionDuration(durationSeconds *int64, tokenExpiration *time.Time) time.Duration {
+// CalculateSessionDuration returns the requested DurationSeconds, or the
+// configured TokenDuration default, capped at MaxSessionLength. The source
+// token's exp deliberately plays no part: per AWS semantics the session
+// outlives the (already verified) web identity token.
+func (s *STSService) CalculateSessionDuration(durationSeconds *int64) time.Duration {
 	var duration time.Duration
 	if durationSeconds != nil {
 		duration = time.Duration(*durationSeconds) * time.Second
 	} else {
-		// Use default from config
 		duration = s.Config.TokenDuration.Duration
-	}
-
-	// If the source token has an expiration, cap the session duration to not exceed it
-	// This follows the principle: "if calculated exp > incoming exp claim, then limit outgoing exp to incoming exp"
-	if tokenExpiration != nil && !tokenExpiration.IsZero() {
-		timeUntilTokenExpiry := time.Until(*tokenExpiration)
-		if timeUntilTokenExpiry <= 0 {
-			// Token already expired - use minimal duration as defense-in-depth
-			// The token should have been rejected during validation, but we handle this defensively
-			glog.V(2).Infof("Source token already expired, using minimal session duration")
-			duration = time.Minute
-		} else if timeUntilTokenExpiry < duration {
-			glog.V(2).Infof("Limiting session duration from %v to %v based on source token expiration",
-				duration, timeUntilTokenExpiry)
-			duration = timeUntilTokenExpiry
-		}
 	}
 
 	// Cap at MaxSessionLength if configured
@@ -1170,7 +1281,7 @@ func (s *STSService) validateAssumeRoleWithCredentialsRequest(request *AssumeRol
 		return fmt.Errorf("ProviderName is required")
 	}
 
-	return validateSessionDurationSeconds(request.DurationSeconds)
+	return s.validateSessionDurationSeconds(request.DurationSeconds)
 }
 
 // ExpireSessionForTesting manually expires a session for testing purposes

@@ -6,13 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/shell"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -25,12 +25,9 @@ const (
 	adminScriptDetectTickMinutes = 17
 )
 
-const defaultAdminScript = `fs.log.purge -daysAgo=7
-volume.deleteEmpty -quietFor=24h -apply
+const defaultAdminScript = `volume.deleteEmpty -quietFor=24h -apply
 volume.fix.replication -apply
 s3.clean.uploads -timeAgo=24h`
-
-var adminScriptTokenRegex = regexp.MustCompile(`'.*?'|".*?"|\S+`)
 
 func init() {
 	RegisterHandler(HandlerFactory{
@@ -142,28 +139,8 @@ func (h *AdminScriptHandler) Detect(ctx context.Context, request *plugin_pb.RunD
 	script := normalizeAdminScript(ReadStringConfig(request.GetAdminConfigValues(), "script", ""))
 	scriptName := strings.TrimSpace(ReadStringConfig(request.GetAdminConfigValues(), "script_name", ""))
 	runIntervalMinutes := readAdminScriptRunIntervalMinutes(request.GetAdminConfigValues())
-	if ShouldSkipDetectionByInterval(request.GetLastSuccessfulRun(), runIntervalMinutes*60) {
-		_ = sender.SendActivity(BuildDetectorActivity(
-			"skipped_by_interval",
-			fmt.Sprintf("ADMIN SCRIPT: Detection skipped due to run interval (%dm)", runIntervalMinutes),
-			map[string]*plugin_pb.ConfigValue{
-				"run_interval_minutes": {
-					Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: int64(runIntervalMinutes)},
-				},
-			},
-		))
-		if err := sender.SendProposals(&plugin_pb.DetectionProposals{
-			JobType:   adminScriptJobType,
-			Proposals: []*plugin_pb.JobProposal{},
-			HasMore:   false,
-		}); err != nil {
-			return err
-		}
-		return sender.SendComplete(&plugin_pb.DetectionComplete{
-			JobType:        adminScriptJobType,
-			Success:        true,
-			TotalProposals: 0,
-		})
+	if skipped, err := SkipDetectionByInterval(request, sender, runIntervalMinutes*60); skipped || err != nil {
+		return err
 	}
 
 	commands := parseAdminScriptCommands(script)
@@ -290,6 +267,11 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 				continue
 			}
 			found = true
+			// The env is reused for every command in the script, and noLock
+			// belongs to the invocation that set it. ForceNoLock already exempts
+			// this path, so this changes nothing today -- it keeps the rule the
+			// same in all three dispatchers rather than resting on that.
+			commandEnv.SetNoLock(false)
 			if err := command.Do(cmd.Args, commandEnv, output); err != nil {
 				msg := fmt.Sprintf("%s: %v", cmd.Name, err)
 				errorMessages = append(errorMessages, msg)
@@ -335,7 +317,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 			Stage:           "running",
 			Message:         fmt.Sprintf("executed %d/%d command(s)", executed, len(execCommands)),
 			Activities: []*plugin_pb.ActivityEvent{
-				BuildExecutorActivity("running", commandLine),
+				BuildExecutorActivity("running", cmd.Name),
 			},
 		}); sendErr != nil {
 			break
@@ -445,16 +427,12 @@ func parseAdminScriptCommands(script string) []adminScriptCommand {
 			if chunk == "" {
 				continue
 			}
-			parts := adminScriptTokenRegex.FindAllString(chunk, -1)
-			if len(parts) == 0 {
+			name, args, ok := shell.SplitScriptCommand(chunk)
+			if !ok {
 				continue
 			}
-			args := make([]string, 0, len(parts)-1)
-			for _, arg := range parts[1:] {
-				args = append(args, strings.Trim(arg, "\"'"))
-			}
 			commands = append(commands, adminScriptCommand{
-				Name: strings.TrimSpace(parts[0]),
+				Name: name,
 				Args: args,
 				Raw:  chunk,
 			})
@@ -575,10 +553,11 @@ func (h *AdminScriptHandler) buildAdminScriptShellOptions(clusterContext *plugin
 	filerGroup := ""
 	mastersValue := strings.Join(masters, ",")
 	options := shell.ShellOptions{
-		Masters:        &mastersValue,
-		GrpcDialOption: h.grpcDialOption,
-		FilerGroup:     &filerGroup,
-		Directory:      "/",
+		Masters:          &mastersValue,
+		GrpcDialOption:   h.grpcDialOption,
+		FilerGroup:       &filerGroup,
+		Directory:        "/",
+		FilerTokenSource: security.FilerAdminToken,
 	}
 
 	// FilerAddresses are pb.ServerAddress strings (host:httpPort.grpcPort).

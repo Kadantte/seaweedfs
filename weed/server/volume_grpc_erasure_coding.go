@@ -2,12 +2,15 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -139,15 +142,8 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 	}
 
 	// write .vif files
-	var expireAtSec uint64
-	if v.Ttl != nil {
-		ttlSecond := v.Ttl.ToSeconds()
-		if ttlSecond > 0 {
-			expireAtSec = uint64(time.Now().Unix()) + ttlSecond //calculated expiration time
-		}
-	}
 	volumeInfo := &volume_server_pb.VolumeInfo{Version: uint32(v.Version())}
-	volumeInfo.ExpireAtSec = expireAtSec
+	volumeInfo.ExpireAtSec = v.ExpireAtSec()
 	// The size the encode actually read, not a separate stat: a replica-sync
 	// write can land between two stats of a live .dat, and the .vif would then
 	// record a DatFileSize and a BlockSize describing different files.
@@ -171,7 +167,14 @@ func (vs *VolumeServer) VolumeEcShardsGenerate(ctx context.Context, req *volume_
 		req.VolumeId, ecCtx.DataShards, ecCtx.ParityShards, ecCtx.Total())
 
 	if err := volume_info.SaveVolumeInfo(baseFileName+".vif", volumeInfo); err != nil {
-		return nil, fmt.Errorf("SaveVolumeInfo %s: %v", baseFileName, err)
+		var ndErr *volume_info.NotCrashDurableError
+		if !errors.As(err, &ndErr) {
+			return nil, fmt.Errorf("SaveVolumeInfo %s: %v", baseFileName, err)
+		}
+		// The .vif is committed but may not be crash-durable. The EC
+		// config is already on disk, so do not clean up the generated
+		// shard files; a restart will find them and the matching metadata.
+		glog.Warningf("SaveVolumeInfo %s saved but not crash-durable: %v", baseFileName, err)
 	}
 
 	shouldCleanup = false
@@ -184,9 +187,25 @@ func recordEcRebuild(result string, d time.Duration) {
 	stats.VolumeServerECRebuildCounter.WithLabelValues(result).Inc()
 }
 
+// ecRebuildErrorWithIds reports a rebuild failure that happened after shards
+// were regenerated on disk. The error still carries their ids so the caller's
+// deferred cleanup keeps the copies it regenerated in place — to the shell an
+// unreported regenerated copy is just an orphan to delete, and a plain gRPC
+// error would drop the response holding them.
+func ecRebuildErrorWithIds(rebuiltShardIds []uint32, err error) error {
+	st := status.New(codes.Internal, err.Error())
+	if withIds, derr := st.WithDetails(&volume_server_pb.VolumeEcShardsRebuildResponse{RebuiltShardIds: rebuiltShardIds}); derr == nil {
+		st = withIds
+	}
+	return st.Err()
+}
+
 // VolumeEcShardsRebuild generates the any of the missing .ec00 ~ .ec13 files
 func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_server_pb.VolumeEcShardsRebuildRequest) (*volume_server_pb.VolumeEcShardsRebuildResponse, error) {
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return nil, err
 	}
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -194,6 +213,14 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	}
 
 	glog.V(0).Infof("VolumeEcShardsRebuild: %v", req)
+
+	// Serialize against full teardown and the other canonical-EC-file writers for this
+	// vid so a concurrent teardown wipe cannot clobber the rebuilt .ecNN/.ecx, and vice
+	// versa. Held across the rebuild IO.
+	lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
+
 	baseFileName := erasure_coding.EcShardBaseFileName(req.Collection, int(req.VolumeId))
 
 	var rebuiltShardIds []uint32
@@ -266,9 +293,72 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 	if !util.FileExists(indexBaseFileName+".ecx") && rebuildLocation.IdxDirectory != rebuildLocation.Directory {
 		indexBaseFileName = path.Join(rebuildLocation.Directory, baseFileName)
 	}
-	if err := erasure_coding.RebuildEcxFile(indexBaseFileName); err != nil {
+	if ev, found := rebuildLocation.FindEcVolume(needle.VolumeId(req.VolumeId)); found {
+		// A mounted volume appends runtime deletes through ev.ecjFile, so the
+		// fold runs under its journal lock on the journal's own base, and the
+		// handle is repointed: otherwise RebuildEcxFile's unlink strands later
+		// appends on the detached inode.
+		indexBaseFileName = ev.EcIndexBaseFileName()
+		folded := false
+		unlockJournal := ev.LockDeletionJournal()
+		err := erasure_coding.RebuildEcxFile(indexBaseFileName)
+		if err == nil {
+			folded = true
+			err = ev.ReopenDeletionJournal()
+		}
+		unlockJournal()
+		if folded {
+			// Mounts on sibling disks can journal into the same .ecj — the
+			// fold unlinked it, so repoint their handles too or their next
+			// append lands on the detached inode, even when this mount's own
+			// reopen failed, and past a sibling that fails.
+			for _, location := range vs.store.Locations {
+				if location == rebuildLocation {
+					continue
+				}
+				if sibling, ok := location.FindEcVolume(needle.VolumeId(req.VolumeId)); ok && sibling.EcIndexBaseFileName() == indexBaseFileName {
+					unlockSibling := sibling.LockDeletionJournal()
+					serr := sibling.ReopenDeletionJournal()
+					unlockSibling()
+					if serr != nil && err == nil {
+						err = fmt.Errorf("reopen shared ec journal on %s: %v", location.Directory, serr)
+					}
+				}
+			}
+		}
+		if err != nil {
+			recordEcRebuild("failure", time.Since(start))
+			return nil, ecRebuildErrorWithIds(rebuiltShardIds, fmt.Errorf("RebuildEcxFile %s: %v", indexBaseFileName, err))
+		}
+	} else if err := erasure_coding.RebuildEcxFile(indexBaseFileName); err != nil {
 		recordEcRebuild("failure", time.Since(start))
-		return nil, fmt.Errorf("RebuildEcxFile %s: %v", indexBaseFileName, err)
+		return nil, ecRebuildErrorWithIds(rebuiltShardIds, fmt.Errorf("RebuildEcxFile %s: %v", indexBaseFileName, err))
+	}
+
+	// A regenerated shard that was mounted keeps serving its old file through
+	// the open descriptor — the rename left the mounted handle on the detached
+	// inode. Repoint every mounted handle of this volume at the file now on
+	// disk, not just this run's outputs: a shard an earlier rebuild wrote on
+	// another disk is "present" this run and would never re-enter
+	// generatedShardIds, yet its mounted handle is still stale.
+	for _, location := range vs.store.Locations {
+		for _, shardId := range location.MountedEcShardIds(needle.VolumeId(req.VolumeId)) {
+			if _, rerr := location.ReopenEcShard(needle.VolumeId(req.VolumeId), shardId); rerr == nil {
+				continue
+			}
+			// The mounted disk lost the file and the rebuild wrote it
+			// elsewhere — or the file is unreadable in place. Drop the stale
+			// handle and remount from whichever local disk holds the rebuilt
+			// file; both steps emit no heartbeat delta, so the master's
+			// registration never flips. A shard that cannot be remounted is
+			// left unmounted — the honest state — rather than serving
+			// replaced bytes. Reporting the rebuilt ids on this path keeps
+			// the caller's cleanup from deleting them as strays.
+			location.UnloadEcShard(needle.VolumeId(req.VolumeId), shardId)
+			if _, _, lerr := vs.store.LoadEcShardAcrossDisks(req.Collection, needle.VolumeId(req.VolumeId), shardId); lerr != nil {
+				glog.Warningf("rebuilt ec shard %d.%d left unmounted: %v", req.VolumeId, shardId, lerr)
+			}
+		}
 	}
 
 	recordEcRebuild("success", time.Since(start))
@@ -308,15 +398,36 @@ func (vs *VolumeServer) VolumeEcShardsRebuild(ctx context.Context, req *volume_s
 }
 
 // VolumeEcShardsCopy copy the .ecx and some ec data slices
-func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_server_pb.VolumeEcShardsCopyRequest) (*volume_server_pb.VolumeEcShardsCopyResponse, error) {
+func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_server_pb.VolumeEcShardsCopyRequest) (_ *volume_server_pb.VolumeEcShardsCopyResponse, err error) {
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return nil, err
 	}
 	if err := vs.CheckMaintenanceMode(); err != nil {
 		return nil, err
 	}
+	if !vs.AllowUntrustedRemoteEndpoints {
+		if err := validateReplicaTarget(ctx, req.SourceDataNode); err != nil {
+			return nil, fmt.Errorf("invalid source data node %s: %w", req.SourceDataNode, err)
+		}
+	}
 
 	glog.V(0).Infof("VolumeEcShardsCopy: %v", req)
+	defer func() {
+		if err != nil {
+			reason := ecShardCopyFailureReason(err)
+			stats.VolumeServerEcShardCopyFailures.WithLabelValues(req.Collection, reason).Inc()
+			glog.Warningf("VolumeEcShardsCopy volume %d shards %v from %s failed (%s): %v", req.VolumeId, req.ShardIds, req.SourceDataNode, reason, err)
+		}
+	}()
+
+	// Overlapping copies of one vid would share the staged index, and a failed
+	// one's cleanup would remove shards another already committed.
+	lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
 
 	var location *storage.DiskLocation
 
@@ -341,6 +452,9 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 
 		// Use the specific disk location
 		location = vs.store.Locations[req.DiskId]
+		if req.DiskType != "" && location.DiskType != types.ToDiskType(req.DiskType) {
+			return nil, status.Errorf(codes.InvalidArgument, "disk %d is %s, not the requested disk type %s", req.DiskId, location.DiskType.ReadableString(), req.DiskType)
+		}
 		glog.V(1).Infof("Using disk %d for EC shard copy: %s", req.DiskId, location.Directory)
 	} else {
 		// Auto-select the target disk: prefer a disk that already owns one
@@ -369,9 +483,12 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 			}
 			return nil, fmt.Errorf("volume %d shards %v are already owned by multiple local disks %v: no single destination; copy per shard or pass disk_id", req.VolumeId, req.ShardIds, dirs)
 		}
-		location = vs.store.FindEcShardTargetLocation(req.Collection, needle.VolumeId(req.VolumeId), erasure_coding.DataShardsCount, shardIds...)
+		location = vs.store.FindEcShardTargetLocation(req.Collection, needle.VolumeId(req.VolumeId), erasure_coding.DataShardsCount, req.DiskType, shardIds...)
 		if location == nil {
-			return nil, fmt.Errorf("no space left")
+			if req.DiskType != "" {
+				return nil, status.Errorf(codes.ResourceExhausted, "no space left on a %s disk, or a disk of another type holds the shards", req.DiskType)
+			}
+			return nil, status.Error(codes.ResourceExhausted, "no space left")
 		}
 	}
 
@@ -386,59 +503,67 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 	}
 	throttler := util.NewWriteThrottler(ioBytePerSecond)
 
-	err := operation.WithVolumeServerClient(true, pb.ServerAddress(req.SourceDataNode), vs.grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+	// A failed copy removes what it added, or every retry against the same
+	// unusable source strands another unmounted shard on this disk.
+	var created ecCopyCreatedFiles
+	err = operation.WithVolumeServerClientOptions(true, pb.ServerAddress(req.SourceDataNode), func(client volume_server_pb.VolumeServerClient) error {
 
-		// copy ec data slices
-		for _, shardId := range req.ShardIds {
-			if _, err := vs.doCopyFileWithThrottler(client, true, req.Collection, req.VolumeId, math.MaxUint32, math.MaxInt64, dataBaseFileName, erasure_coding.ToExt(int(shardId)), false, false, nil, throttler); err != nil {
+		// The index is staged first, so a source whose .ecx is unusable fails
+		// the copy before any shard lands here. It is committed after every
+		// other file, so a failed copy leaves an existing holder's index as is.
+		ecxPath := indexBaseFileName + ".ecx"
+		var stagedEcx string
+		if req.CopyEcxFile {
+			staged, err := vs.stageEcxFile(client, req.Collection, req.VolumeId, ecxPath, throttler)
+			if err != nil {
 				return err
 			}
+			stagedEcx = staged
+			defer os.Remove(stagedEcx)
 		}
 
-		if req.CopyEcxFile {
-
-			// copy ecx file
-			if _, err := vs.doCopyFileWithThrottler(client, true, req.Collection, req.VolumeId, math.MaxUint32, math.MaxInt64, indexBaseFileName, ".ecx", false, false, nil, throttler); err != nil {
+		// copy ec data slices. Each shard is staged and moved into place only
+		// once the whole copy succeeds, so a failed transfer leaves a shard
+		// already here as is and never removes one another writer put there.
+		var stagedShards []uint32
+		seen := make(map[uint32]bool, len(req.ShardIds))
+		for _, shardId := range req.ShardIds {
+			if seen[shardId] {
+				continue
+			}
+			seen[shardId] = true
+			ext := erasure_coding.ToExt(int(shardId))
+			staged, err := vs.stageEcCopyFile(client, req.Collection, req.VolumeId, ext, dataBaseFileName+ext, false, throttler)
+			if err != nil {
 				return err
 			}
-			// Defense in depth: writeToFile now removes partial files on
-			// stream error, but a source that genuinely held a 0-byte
-			// .ecx (e.g. a corrupted upstream replica) would otherwise
-			// leave a 0-byte file here and the mount path would reject
-			// it later. Catch that at distribute time so the orchestrator
-			// can pick a different source rather than learning about it
-			// at mount.
-			// Stat failure must not silently pass. doCopyFile reported
-			// success, but if the file is gone, unreadable, or a directory
-			// somehow, the orchestrator should learn now — at mount time
-			// the operator only sees "no .ecx found" with no useful context
-			// about which step actually failed.
-			ecxPath := indexBaseFileName + ".ecx"
-			info, statErr := os.Stat(ecxPath)
-			if statErr != nil {
-				return fmt.Errorf("VolumeEcShardsCopy volume %d: stat copied .ecx %s: %w", req.VolumeId, ecxPath, statErr)
+			defer os.Remove(staged)
+			stagedShards = append(stagedShards, shardId)
+		}
+
+		// The sidecars are staged too and committed with the index, so a failed
+		// copy cannot pair a new .vif with the index this disk keeps. The .vif
+		// is fetched even when not installed: it names the copied shards' run.
+		var stagedSidecars []string
+		stagedVif, err := vs.stageEcCopyFile(client, req.Collection, req.VolumeId, ".vif", dataBaseFileName+".vif", true, throttler)
+		if err != nil {
+			return err
+		}
+		if stagedVif != "" {
+			defer os.Remove(stagedVif)
+			if err := vs.requireMountedEncodeRun(needle.VolumeId(req.VolumeId), stagedVif); err != nil {
+				return err
 			}
-			if info.IsDir() {
-				return fmt.Errorf("VolumeEcShardsCopy volume %d: copied .ecx path %s is a directory", req.VolumeId, ecxPath)
-			}
-			if info.Size() == 0 {
-				if removeErr := os.Remove(ecxPath); removeErr != nil && !os.IsNotExist(removeErr) {
-					glog.Warningf("VolumeEcShardsCopy volume %d: remove 0-byte .ecx %s: %v", req.VolumeId, ecxPath, removeErr)
-				}
-				return fmt.Errorf("VolumeEcShardsCopy volume %d: source .ecx is 0 bytes", req.VolumeId)
+			if req.CopyVifFile {
+				stagedSidecars = append(stagedSidecars, dataBaseFileName+".vif")
 			}
 		}
 
 		if req.CopyEcjFile {
-			// copy ecj file
-			if _, err := vs.doCopyFileWithThrottler(client, true, req.Collection, req.VolumeId, math.MaxUint32, math.MaxInt64, indexBaseFileName, ".ecj", true, true, nil, throttler); err != nil {
-				return err
-			}
-		}
-
-		if req.CopyVifFile {
-			// copy vif file
-			if _, err := vs.doCopyFileWithThrottler(client, true, req.Collection, req.VolumeId, math.MaxUint32, math.MaxInt64, dataBaseFileName, ".vif", false, true, nil, throttler); err != nil {
+			// The journal is a *set* of ids: merge the source's into the
+			// local one as a union, never append it whole.
+			created.track(indexBaseFileName + ".ecj")
+			if err := vs.copyEcjAndMerge(client, req.Collection, req.VolumeId, location.Directory, indexBaseFileName, throttler); err != nil {
 				return err
 			}
 		}
@@ -449,26 +574,281 @@ func (vs *VolumeServer) VolumeEcShardsCopy(ctx context.Context, req *volume_serv
 			// distribution) has no Prepare backstop, and fresh-encode sidecar
 			// writes are best-effort, so a missing source sidecar is a no-op
 			// (ignore-not-found): the holder is simply unprotected.
-			if _, err := vs.doCopyFileWithThrottler(client, true, req.Collection, req.VolumeId, math.MaxUint32, math.MaxInt64, dataBaseFileName, erasure_coding.BitrotSidecarExt, false, true, nil, throttler); err != nil {
+			sidecarPath := dataBaseFileName + erasure_coding.BitrotSidecarExt
+			staged, err := vs.stageEcCopyFile(client, req.Collection, req.VolumeId, erasure_coding.BitrotSidecarExt, sidecarPath, true, throttler)
+			if err != nil {
 				return fmt.Errorf("VolumeEcShardsCopy volume %d: copy %s sidecar: %w", req.VolumeId, erasure_coding.BitrotSidecarExt, err)
+			}
+			if staged != "" {
+				defer os.Remove(staged)
+				stagedSidecars = append(stagedSidecars, sidecarPath)
+			}
+		}
+
+		for _, path := range stagedSidecars {
+			created.track(path)
+			if err := os.Rename(path+".copying", path); err != nil {
+				return fmt.Errorf("VolumeEcShardsCopy volume %d: commit copied %s: %w", req.VolumeId, path, err)
+			}
+		}
+
+		for _, shardId := range stagedShards {
+			shardPath := dataBaseFileName + erasure_coding.ToExt(int(shardId))
+			// A mounted shard reads the file once reopened, so it is not ours to remove.
+			if _, mounted := location.FindEcShard(needle.VolumeId(req.VolumeId), erasure_coding.ShardId(shardId)); !mounted {
+				created.track(shardPath)
+			}
+			if err := os.Rename(shardPath+".copying", shardPath); err != nil {
+				return fmt.Errorf("VolumeEcShardsCopy volume %d: commit copied %s: %w", req.VolumeId, shardPath, err)
+			}
+			// A mounted shard keeps reading the replaced inode until reopened.
+			if _, err := location.ReopenEcShard(needle.VolumeId(req.VolumeId), erasure_coding.ShardId(shardId)); err != nil {
+				if diskId := slices.Index(vs.store.Locations, location); diskId >= 0 {
+					vs.store.UnmountEcShardOnDisk(diskId, needle.VolumeId(req.VolumeId), erasure_coding.ShardId(shardId))
+				}
+				return fmt.Errorf("VolumeEcShardsCopy volume %d: reopen replaced shard %d: %w", req.VolumeId, shardId, err)
+			}
+		}
+
+		if stagedEcx != "" {
+			created.track(ecxPath)
+			if err := commitStagedEcx(stagedEcx, ecxPath); err != nil {
+				return fmt.Errorf("VolumeEcShardsCopy volume %d: commit copied .ecx %s: %w", req.VolumeId, ecxPath, err)
 			}
 		}
 		return nil
-	})
+	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceDataNode))
 	if err != nil {
-		return nil, fmt.Errorf("VolumeEcShardsCopy volume %d: %v", req.VolumeId, err)
+		created.remove(req.VolumeId)
+		return nil, fmt.Errorf("VolumeEcShardsCopy volume %d: %w", req.VolumeId, err)
 	}
 
 	return &volume_server_pb.VolumeEcShardsCopyResponse{}, nil
 }
 
+// ecShardCopyFailureReason maps a failed EC shard copy to a bounded reason
+// label. Errors from the source arrive as gRPC text, so it matches messages.
+func ecShardCopyFailureReason(err error) string {
+	code := status.Code(err)
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, ".ecx is 0 bytes"):
+		return stats.EcShardCopyEmptyIndex
+	case code == codes.ResourceExhausted || strings.Contains(msg, "no space left"):
+		return stats.EcShardCopyNoSpace
+	case code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "deadline exceeded") || strings.Contains(msg, "deadlineexceeded") || strings.Contains(msg, "deadline expired") || strings.Contains(msg, "deadline has elapsed") || strings.Contains(msg, "timeout") || strings.Contains(msg, "timed out"):
+		return stats.EcShardCopyTimeout
+	case code == codes.NotFound || strings.Contains(msg, "not found") || strings.Contains(msg, "notfound"):
+		return stats.EcShardCopySourceNotFound
+	case strings.Contains(msg, "input/output error"):
+		return stats.EcShardCopyIoError
+	}
+	return stats.EcShardCopyOther
+}
+
+// requireMountedEncodeRun refuses a copied .vif of another encode run than the
+// one this server mounts for the volume: the mounted volume would keep
+// reporting its run while serving the copied bytes.
+func (vs *VolumeServer) requireMountedEncodeRun(vid needle.VolumeId, stagedVif string) error {
+	vi, _, found, _ := volume_info.MaybeLoadVolumeInfo(stagedVif)
+	run := vi.GetEcShardConfig().GetEncodeTsNs()
+	if !found || run == 0 {
+		return nil
+	}
+	for _, location := range vs.store.Locations {
+		if ecv, ok := location.FindEcVolume(vid); ok && ecv.EncodeTsNs != 0 && ecv.EncodeTsNs != run {
+			return status.Errorf(codes.FailedPrecondition, "copied shards are encode run %d but %s mounts run %d", run, location.Directory, ecv.EncodeTsNs)
+		}
+	}
+	return nil
+}
+
+// requireOneLocalEncodeRun refuses to serve the files of a volume whose disks
+// here hold different encode runs: each copied file is looked up on its own,
+// so a copy could pair one run's shards with another run's .vif.
+func (vs *VolumeServer) requireOneLocalEncodeRun(collection string, vid uint32) error {
+	baseFileName := erasure_coding.EcShardBaseFileName(collection, int(vid)) + ".vif"
+	var run int64
+	for _, location := range vs.store.Locations {
+		for _, dir := range []string{location.Directory, location.IdxDirectory} {
+			vi, _, found, _ := volume_info.MaybeLoadVolumeInfo(util.Join(dir, baseFileName))
+			r := vi.GetEcShardConfig().GetEncodeTsNs()
+			if !found || r == 0 {
+				continue
+			}
+			if run != 0 && run != r {
+				return status.Errorf(codes.FailedPrecondition, "ec volume %d holds encode runs %d and %d on this server", vid, run, r)
+			}
+			run = r
+		}
+	}
+	return nil
+}
+
+// ecCopyCreatedFiles records the files a VolumeEcShardsCopy adds to its disk,
+// so a failed copy removes exactly those and never one that was already there.
+type ecCopyCreatedFiles []string
+
+func (c *ecCopyCreatedFiles) track(path string) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		*c = append(*c, path)
+	}
+}
+
+func (c ecCopyCreatedFiles) remove(vid uint32) {
+	for _, path := range c {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			glog.Warningf("VolumeEcShardsCopy volume %d: remove %s after failed copy: %v", vid, path, err)
+		}
+	}
+}
+
+// stageEcxFile copies the source's .ecx beside ecxPath and returns the staged
+// path once it proves non-empty; the caller renames it into place. A source
+// holding a 0-byte index neither lands a stub nor truncates an .ecx this disk
+// already has.
+func (vs *VolumeServer) stageEcxFile(client volume_server_pb.VolumeServerClient, collection string, vid uint32, ecxPath string, throttler *util.WriteThrottler) (string, error) {
+	staging, err := vs.stageEcCopyFile(client, collection, vid, ".ecx", ecxPath, false, throttler)
+	if err != nil {
+		return "", err
+	}
+	// Stat failure must not silently pass: at mount time the operator would
+	// only see "no .ecx found" with no context about which step failed.
+	info, err := os.Stat(staging)
+	if err != nil {
+		return "", fmt.Errorf("VolumeEcShardsCopy volume %d: stat copied .ecx %s: %w", vid, staging, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("VolumeEcShardsCopy volume %d: copied .ecx path %s is a directory", vid, staging)
+	}
+	if info.Size() == 0 {
+		if removeErr := os.Remove(staging); removeErr != nil && !os.IsNotExist(removeErr) {
+			glog.Warningf("VolumeEcShardsCopy volume %d: remove 0-byte .ecx %s: %v", vid, staging, removeErr)
+		}
+		return "", fmt.Errorf("VolumeEcShardsCopy volume %d: source .ecx is 0 bytes", vid)
+	}
+	return staging, nil
+}
+
+// stageEcCopyFile copies the source's ext file of vid to path+".copying" and
+// returns the staged path; the caller renames it into place. With
+// ignoreSourceFileNotFound, a source without the file stages nothing and
+// returns "".
+func (vs *VolumeServer) stageEcCopyFile(client volume_server_pb.VolumeServerClient, collection string, vid uint32, ext, path string, ignoreSourceFileNotFound bool, throttler *util.WriteThrottler) (string, error) {
+	stream, err := client.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+		VolumeId:                 vid,
+		Ext:                      ext,
+		CompactionRevision:       math.MaxUint32,
+		StopOffset:               math.MaxInt64,
+		Collection:               collection,
+		IsEcVolume:               true,
+		IgnoreSourceFileNotFound: ignoreSourceFileNotFound,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to start copying volume %d %s file: %v", vid, ext, err)
+	}
+	staging := path + ".copying"
+	modifiedTsNs, err := writeToFile(stream, staging, throttler, false, ignoreSourceFileNotFound, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to copy %s file: %v", path, err)
+	}
+	if ignoreSourceFileNotFound && modifiedTsNs == 0 {
+		return "", nil
+	}
+	return staging, nil
+}
+
+// commitStagedEcx installs a staged index at ecxPath. An index already there
+// is overwritten in place: mounted EcVolumes read it through open handles, which
+// a rename would leave on the replaced inode.
+func commitStagedEcx(staged, ecxPath string) error {
+	dst, err := os.OpenFile(ecxPath, os.O_WRONLY, 0)
+	if os.IsNotExist(err) {
+		return os.Rename(staged, ecxPath)
+	}
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	src, err := os.Open(staged)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	n, err := io.Copy(dst, src)
+	if err != nil {
+		return err
+	}
+	if err := dst.Truncate(n); err != nil {
+		return err
+	}
+	return dst.Sync()
+}
+
+// copyEcjAndMerge folds the source peer's .ecj into the local journal of vid
+// as a set union: only ids the local journal lacks are appended, so a
+// shard bounced between servers cannot grow it. The source journal streams
+// straight into memory — no staging file — and a source without one is not an
+// error. destDir is the receiving disk's data directory and destBase its index
+// base name.
+func (vs *VolumeServer) copyEcjAndMerge(client volume_server_pb.VolumeServerClient, collection string, vid uint32, destDir, destBase string, throttler *util.WriteThrottler) error {
+	stream, err := client.CopyFile(context.Background(), &volume_server_pb.CopyFileRequest{
+		VolumeId:                 vid,
+		Ext:                      ".ecj",
+		CompactionRevision:       math.MaxUint32,
+		StopOffset:               math.MaxInt64,
+		Collection:               collection,
+		IsEcVolume:               true,
+		IgnoreSourceFileNotFound: true,
+	})
+	if err != nil {
+		return fmt.Errorf("volume %d: start copying .ecj: %w", vid, err)
+	}
+	ids, found, err := receiveEcjIds(stream, throttler)
+	if err != nil {
+		return fmt.Errorf("volume %d: copy .ecj: %w", vid, err)
+	}
+	if !found {
+		return nil
+	}
+	if _, err := vs.store.MergeEcJournal(needle.VolumeId(vid), destDir, destBase+".ecj", ids); err != nil {
+		return fmt.Errorf("volume %d: merge .ecj: %w", vid, err)
+	}
+	return nil
+}
+
+// receiveEcjIds decodes a CopyFile stream of an .ecj into its distinct ids.
+// found is false only when the source has no journal, which the source
+// signals with neither a modified time nor any bytes; an empty journal still
+// carries its modified time.
+func receiveEcjIds(stream volume_server_pb.VolumeServer_CopyFileClient, throttler *util.WriteThrottler) (ids map[types.NeedleId]struct{}, found bool, err error) {
+	decoder := erasure_coding.NewEcjIdDecoder()
+	for {
+		resp, recvErr := stream.Recv()
+		if recvErr == io.EOF {
+			break
+		}
+		if recvErr != nil {
+			return nil, false, recvErr
+		}
+		if resp.ModifiedTsNs != 0 || len(resp.FileContent) > 0 {
+			found = true
+		}
+		decoder.Write(resp.FileContent)
+		throttler.MaybeSlowdown(int64(len(resp.FileContent)))
+	}
+	return decoder.Ids(), found, nil
+}
+
 // VolumeEcShardsDelete local delete the .ecx and some ec data slices if not needed
 // the shard should not be mounted before calling this.
+// Allowed in maintenance mode: like VolumeDelete it only removes data, and
+// evacuating EC shards off a server in maintenance mode ends here (issue #11066).
 func (vs *VolumeServer) VolumeEcShardsDelete(ctx context.Context, req *volume_server_pb.VolumeEcShardsDeleteRequest) (*volume_server_pb.VolumeEcShardsDeleteResponse, error) {
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
 		return nil, err
 	}
-	if err := vs.CheckMaintenanceMode(); err != nil {
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return nil, err
 	}
 
@@ -480,6 +860,9 @@ func (vs *VolumeServer) VolumeEcShardsDelete(ctx context.Context, req *volume_se
 			// volume and wipe every EC artifact for it on every disk, not just the listed
 			// shards, so a remote node retains no stale generation a fresh copy collides with.
 			glog.V(0).Infof("ec volume %s full teardown", bName)
+			lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
+			lifecycle.Lock()
+			defer lifecycle.Unlock()
 			vs.store.UnloadEcVolume(needle.VolumeId(req.VolumeId))
 			for _, location := range vs.store.Locations {
 				dataBase := storage.VolumeFileName(location.Directory, req.Collection, int(req.VolumeId))
@@ -512,7 +895,34 @@ func (vs *VolumeServer) VolumeEcShardsDelete(ctx context.Context, req *volume_se
 		return &volume_server_pb.VolumeEcShardsDeleteResponse{FullTeardownDone: true}, nil
 	}
 
+	if req.DeleteGenerationsOlderThan > 0 {
+		// Post-commit cleanup of a 2PC generation switch: the committed
+		// generation has been promoted to the canonical names, so only the
+		// staged <base>.*.v<N> files strictly older than the threshold are
+		// superseded and safe to remove. Versioned files are never mounted,
+		// so nothing needs to be unloaded first.
+		for _, location := range vs.store.Locations {
+			dataBase := storage.VolumeFileName(location.Directory, req.Collection, int(req.VolumeId))
+			idxBase := storage.VolumeFileName(location.IdxDirectory, req.Collection, int(req.VolumeId))
+			if err := erasure_coding.RemoveEcGenerationFiles(dataBase, req.DeleteGenerationsOlderThan); err != nil {
+				return nil, fmt.Errorf("ec generation cleanup of volume %d on %s: %w", req.VolumeId, location.Directory, err)
+			}
+			if dataBase != idxBase {
+				if err := erasure_coding.RemoveEcGenerationFiles(idxBase, req.DeleteGenerationsOlderThan); err != nil {
+					return nil, fmt.Errorf("ec generation cleanup of volume %d on %s: %w", req.VolumeId, location.IdxDirectory, err)
+				}
+			}
+		}
+		return &volume_server_pb.VolumeEcShardsDeleteResponse{}, nil
+	}
+
 	glog.V(0).Infof("ec volume %s shard delete %v", bName, req.ShardIds)
+
+	// A copy's staged shards are invisible to the last-shard check below, so
+	// wait for it rather than remove the index it is about to need.
+	lifecycle := vs.store.EcLifecycleLock(needle.VolumeId(req.VolumeId))
+	lifecycle.Lock()
+	defer lifecycle.Unlock()
 
 	// Pass 1: delete the requested shard files (and any now-orphaned per-disk bitrot
 	// sidecars) on every disk.
@@ -564,14 +974,37 @@ func deleteEcShardIdsForEachLocation(bName string, location *storage.DiskLocatio
 	// Delete the requested shard files unconditionally. Gating on a local .ecx
 	// (still used for index-file routing below) would leak an orphan shard left
 	// by a failed copy that reconciliation later mounts under a foreign index.
+	shardFileNames := make([]string, 0, len(shardIds))
 	for _, shardId := range shardIds {
-		shardFileName := dataBaseFilename + erasure_coding.ToExt(int(shardId))
-		if util.FileExists(shardFileName) {
-			found = true
-			if err := removeFileIfExists(shardFileName); err != nil {
-				return fmt.Errorf("remove ec shard %s: %w", shardFileName, err)
+		shardFileNames = append(shardFileNames, dataBaseFilename+erasure_coding.ToExt(int(shardId)))
+	}
+	// The shard and every 2PC generation of it (<name>.v<N>) are removed:
+	// the shard must not live on this disk at all. Names match literally —
+	// a glob would let glob metacharacters in the collection part of bName
+	// leak into another volume's files.
+	entries, readErr := os.ReadDir(location.Directory)
+	switch {
+	case readErr == nil:
+		for _, entry := range entries {
+			for _, shardFileName := range shardFileNames {
+				name := filepath.Join(location.Directory, entry.Name())
+				if name != shardFileName && erasure_coding.EcFileGeneration(entry.Name(), filepath.Base(shardFileName)) < 0 {
+					continue
+				}
+				if util.FileExists(name) {
+					found = true
+					if err := removeFileIfExists(name); err != nil {
+						return fmt.Errorf("remove ec shard %s: %w", name, err)
+					}
+				}
 			}
 		}
+	case errors.Is(readErr, fs.ErrNotExist):
+		// No such directory means no shard files on this disk.
+	default:
+		// A listing failure must not fall back to canonical names only:
+		// staged .v<N> files would survive while the RPC reports success.
+		return fmt.Errorf("list %s for ec shards of %s: %w", location.Directory, bName, readErr)
 	}
 
 	if !found {
@@ -629,13 +1062,13 @@ func removeEcSharedIndexFiles(bName string, location *storage.DiskLocation, hasE
 	dataBaseFilename := path.Join(location.Directory, bName)
 	if hasEcxFile {
 		// .ecx/.ecj may be in either dir depending on when -dir.idx was configured.
-		for _, p := range []string{indexBaseFilename + ".ecx", indexBaseFilename + ".ecj"} {
+		for _, p := range []string{indexBaseFilename + ".ecx", indexBaseFilename + ".ecj", indexBaseFilename + erasure_coding.EcjCompactTmpExt} {
 			if err := removeFileIfExists(p); err != nil {
 				return err
 			}
 		}
 		if location.IdxDirectory != location.Directory {
-			for _, p := range []string{dataBaseFilename + ".ecx", dataBaseFilename + ".ecj"} {
+			for _, p := range []string{dataBaseFilename + ".ecx", dataBaseFilename + ".ecj", dataBaseFilename + erasure_coding.EcjCompactTmpExt} {
 				if err := removeFileIfExists(p); err != nil {
 					return err
 				}
@@ -699,11 +1132,20 @@ func removeStaleEcArtifacts(dataBaseFileName, indexBaseFileName string, total in
 	// .ecx/.ecj/.ecsum may sit in either dir depending on -dir.idx; clear both.
 	record(removeFileIfExists(indexBaseFileName + ".ecx"))
 	record(removeFileIfExists(indexBaseFileName + ".ecj"))
+	record(removeFileIfExists(indexBaseFileName + erasure_coding.EcjCompactTmpExt))
 	record(removeBitrotSidecars(indexBaseFileName))
 	if dataBaseFileName != indexBaseFileName {
 		record(removeFileIfExists(dataBaseFileName + ".ecx"))
 		record(removeFileIfExists(dataBaseFileName + ".ecj"))
+		record(removeFileIfExists(dataBaseFileName + erasure_coding.EcjCompactTmpExt))
 		record(removeBitrotSidecars(dataBaseFileName))
+	}
+
+	// Generations staged by the 2PC switch are <base>.ecNN.v<N> plus the
+	// versioned .ecx/.ecj/.vif/.ecsum: a teardown of this disk leaves none.
+	record(erasure_coding.RemoveEcGenerationFiles(dataBaseFileName, 0))
+	if dataBaseFileName != indexBaseFileName {
+		record(erasure_coding.RemoveEcGenerationFiles(indexBaseFileName, 0))
 	}
 
 	// Canonical <base>.vif. A shard copy installs shards + .ecx before .vif, so an
@@ -816,6 +1258,9 @@ func isEcDataShardFile(fileName, baseName string) bool {
 }
 
 func (vs *VolumeServer) VolumeEcShardsMount(ctx context.Context, req *volume_server_pb.VolumeEcShardsMountRequest) (*volume_server_pb.VolumeEcShardsMountResponse, error) {
+	if err := checkVolumeCollection(req.Collection); err != nil {
+		return nil, err
+	}
 
 	glog.V(0).Infof("VolumeEcShardsMount: %v", req)
 
@@ -827,6 +1272,9 @@ func (vs *VolumeServer) VolumeEcShardsMount(ctx context.Context, req *volume_ser
 		vs.recoverMissingEcIndexes(req.VolumeId)
 	}
 
+	// A failed shard stops the batch, but the shards mounted before it still
+	// get the sidecar reload below.
+	var mountErr error
 	for _, shardId := range req.ShardIds {
 		err := vs.store.MountEcShards(req.Collection, needle.VolumeId(req.VolumeId), erasure_coding.ShardId(shardId), req.SourceDiskType)
 
@@ -837,7 +1285,8 @@ func (vs *VolumeServer) VolumeEcShardsMount(ctx context.Context, req *volume_ser
 		}
 
 		if err != nil {
-			return nil, fmt.Errorf("mount %d.%d: %v", req.VolumeId, shardId, err)
+			mountErr = fmt.Errorf("mount %d.%d: %v", req.VolumeId, shardId, err)
+			break
 		}
 	}
 
@@ -860,6 +1309,9 @@ func (vs *VolumeServer) VolumeEcShardsMount(ctx context.Context, req *volume_ser
 	ecMetadataDirs := vs.store.EcMetadataDirs()
 	for _, v := range vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)) {
 		v.ReloadBitrotSidecar(ecMetadataDirs...)
+	}
+	if mountErr != nil {
+		return nil, mountErr
 	}
 
 	return &volume_server_pb.VolumeEcShardsMountResponse{}, nil
@@ -906,10 +1358,16 @@ func (vs *VolumeServer) VolumeEcShardRead(req *volume_server_pb.VolumeEcShardRea
 	if req.EncodeTsNs != 0 && req.EncodeTsNs != ecVolume.EncodeTsNs {
 		return fmt.Errorf("ec shard %d.%d belongs to a different encode run", req.VolumeId, req.ShardId)
 	}
+	if _, _, quarantined := ecVolume.GetIoErrorState(); quarantined {
+		return fmt.Errorf("ec shard %d.%d is on a disk quarantined after IO errors", req.VolumeId, req.ShardId)
+	}
 
 	if req.FileKey != 0 {
-		_, size, _ := ecVolume.FindNeedleFromEcx(types.Uint64ToNeedleId(req.FileKey))
-		if size.IsDeleted() {
+		_, size, err := ecVolume.FindNeedleFromEcx(types.Uint64ToNeedleId(req.FileKey))
+		if err != nil && !errors.Is(err, erasure_coding.NotFoundError) {
+			return fmt.Errorf("ec shard %d.%d locate needle %d: %w", req.VolumeId, req.ShardId, req.FileKey, err)
+		}
+		if err == nil && size.IsDeleted() {
 			return stream.Send(&volume_server_pb.VolumeEcShardReadResponse{
 				IsDeleted:  true,
 				EncodeTsNs: ecVolume.EncodeTsNs,
@@ -932,6 +1390,12 @@ func (vs *VolumeServer) VolumeEcShardRead(req *volume_server_pb.VolumeEcShardRea
 			bufferSize = bytesToRead
 		}
 		bytesread, err := ecShard.ReadAt(buffer[0:bufferSize], startOffset)
+
+		if err != nil && err != io.EOF {
+			ecVolume.CheckReadWriteError(err)
+		} else {
+			ecVolume.CheckReadWriteError(nil)
+		}
 
 		// println("read", ecShard.FileName(), "startOffset", startOffset, bytesread, "bytes, with target", bufferSize)
 		if bytesread > 0 {
@@ -975,32 +1439,47 @@ func (vs *VolumeServer) VolumeEcBlobDelete(ctx context.Context, req *volume_serv
 
 	resp := &volume_server_pb.VolumeEcBlobDeleteResponse{}
 
-	for _, location := range vs.store.Locations {
-		if localEcVolume, found := location.FindEcVolume(needle.VolumeId(req.VolumeId)); found {
-
-			_, size, _, err := localEcVolume.LocateEcShardNeedle(types.NeedleId(req.FileKey), needle.Version(req.Version))
-			if err != nil {
-				return nil, fmt.Errorf("locate in local ec volume: %w", err)
-			}
-			if size.IsDeleted() {
-				return resp, nil
-			}
-
-			err = localEcVolume.DeleteNeedleFromEcx(types.NeedleId(req.FileKey))
-			if err != nil {
-				return nil, err
-			}
-
-			break
+	// Each disk holding shards of the volume mounts its own runtime with its
+	// own deletion set, and a shard read checks the runtime of the disk that
+	// holds the shard, so every runtime records the delete. A retry on this
+	// server resolves the volume through the first runtime, so it records
+	// last: a failure on any other leaves it live and the retry fans out again.
+	var pending []*erasure_coding.EcVolume
+	for i, localEcVolume := range vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId)) {
+		live, err := isLiveInLocalEcVolume(localEcVolume, req, i > 0)
+		if err != nil {
+			return nil, err
+		}
+		if live {
+			pending = append(pending, localEcVolume)
+		}
+	}
+	for i := len(pending) - 1; i >= 0; i-- {
+		if err := pending[i].DeleteNeedleFromEcx(types.NeedleId(req.FileKey)); err != nil {
+			return nil, err
 		}
 	}
 
 	return resp, nil
 }
 
+func isLiveInLocalEcVolume(localEcVolume *erasure_coding.EcVolume, req *volume_server_pb.VolumeEcBlobDeleteRequest, sibling bool) (bool, error) {
+	_, size, _, err := localEcVolume.LocateEcShardNeedle(types.NeedleId(req.FileKey), needle.Version(req.Version))
+	if err != nil {
+		if sibling && errors.Is(err, erasure_coding.NotFoundError) {
+			return false, nil
+		}
+		return false, fmt.Errorf("locate in local ec volume: %w", err)
+	}
+	return !size.IsDeleted(), nil
+}
+
 // VolumeEcShardsToVolume generates the .idx, .dat files from .ecx, .ecj and .ec01 ~ .ec14 files
 func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_server_pb.VolumeEcShardsToVolumeRequest) (*volume_server_pb.VolumeEcShardsToVolumeResponse, error) {
 	if err := vs.checkGrpcAdminAuth(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkVolumeCollection(req.Collection); err != nil {
 		return nil, err
 	}
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -1016,6 +1495,11 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	if req.FromStaged {
 		return vs.adoptStagedVolume(req)
 	}
+
+	if _, loaded := vs.ecDecodesInFlight.LoadOrStore(req.VolumeId, struct{}{}); loaded {
+		return nil, status.Errorf(codes.Unavailable, "ec volume %d is already being decoded", req.VolumeId)
+	}
+	defer vs.ecDecodesInFlight.Delete(req.VolumeId)
 
 	// Collect all EC shards (NewEcVolume will load EC config from .vif into v.ECContext)
 	// Use MaxShardCount (32) to support custom EC ratios up to 32 total shards
@@ -1047,18 +1531,50 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		}
 	}
 
-	dataBaseFileName, indexBaseFileName := v.DataBaseFileName(), v.IndexBaseFileName()
-	if !util.FileExists(indexBaseFileName + ".ecx") {
-		indexBaseFileName = dataBaseFileName
+	dataBaseFileName := v.DataBaseFileName()
+	// The fold and the index write must work on the same .ecj that runtime
+	// deletes append to through ecjFile — the volume's resolved index dir,
+	// which can differ from IndexBaseFileName when an .ecx copy exists in
+	// both the data and index directories.
+	indexBaseFileName := v.EcIndexBaseFileName()
+
+	// Resolve the offline-compaction location before taking the journal
+	// lock: FindEcVolume takes the ec-volume map lock, and acquiring it inside
+	// the journal lock inverts DestroyEcVolume's map->journal order — a decode
+	// holding the journal lock while waiting on the map deadlocks a destroy
+	// holding the map lock while waiting on the journal.
+	var volumeLocation *storage.DiskLocation
+	for _, location := range vs.store.Locations {
+		if candidate, found := location.FindEcVolume(needle.VolumeId(req.VolumeId)); found && candidate == v {
+			volumeLocation = location
+			break
+		}
+	}
+	if volumeLocation == nil {
+		return nil, fmt.Errorf("ec volume %d location not found for offline compaction", req.VolumeId)
 	}
 
 	// Merge .ecj deletions into .ecx so that HasLiveNeedles and FindDatFileSize
 	// see the full set of deleted needles. Without this, needles deleted after the
 	// last ecx rebuild would still appear live, causing the decoded .dat to include
 	// data that should be skipped and HasLiveNeedles to return a false positive.
+	//
+	// The journal lock is held across the fold: RebuildEcxFile unlinks .ecj,
+	// and a delete committed between its read and the unlink would land on the
+	// detached inode that ecjFile keeps open — synced, successful, and
+	// invisible to every path-based reader. ReopenDeletionJournal then points
+	// the handle back at a fresh journal, so deletes committed during the .dat
+	// rebuild stay durable and reach the index write below.
+	unlockJournal := v.LockDeletionJournal()
 	if err := erasure_coding.RebuildEcxFile(indexBaseFileName); err != nil {
+		unlockJournal()
 		return nil, fmt.Errorf("RebuildEcxFile %s: %v", indexBaseFileName, err)
 	}
+	if err := v.ReopenDeletionJournal(); err != nil {
+		unlockJournal()
+		return nil, fmt.Errorf("reopen deletion journal %s: %v", indexBaseFileName, err)
+	}
+	unlockJournal()
 
 	// If the EC index contains no live entries, decoding should be a no-op:
 	// just allow the caller to purge EC shards and do not generate an empty normal volume.
@@ -1068,6 +1584,25 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 	}
 	if !hasLive {
 		return nil, status.Errorf(codes.FailedPrecondition, "ec volume %d %s", req.VolumeId, erasure_coding.EcNoLiveEntriesSubstring)
+	}
+
+	// A rebuild's backfill writes the sidecar without reloading the mounted
+	// runtimes, so resolve it again the way a shard mount does. Any runtime
+	// left finds it on every disk; with none left (an unmount raced the
+	// decode) the protection would read as Off.
+	ecVolumes := vs.store.FindAllEcVolumes(needle.VolumeId(req.VolumeId))
+	if len(ecVolumes) == 0 {
+		return nil, fmt.Errorf("ec volume %d was unmounted during the decode", req.VolumeId)
+	}
+	ecMetadataDirs := vs.store.EcMetadataDirs()
+	for _, ecVolume := range ecVolumes {
+		if err := ecVolume.ReloadBitrotSidecar(ecMetadataDirs...); err != nil {
+			return nil, fmt.Errorf("ec volume %d: %w", req.VolumeId, err)
+		}
+	}
+	prot, bitrotStatus := erasure_coding.SelectBitrotProtection(ecVolumes)
+	if err := erasure_coding.VerifyEcVolumeDataShards(prot, bitrotStatus, shardFileNames); err != nil {
+		return nil, fmt.Errorf("ec volume %d: %w", req.VolumeId, err)
 	}
 
 	// calculate .dat file size. Pass shard 0's resolved path: on a multi-disk
@@ -1094,6 +1629,11 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		return nil, err
 	}
 
+	// Runtime deletes serialize on the volume's journal lock; holding it from
+	// the journal-consuming index write through the offline compaction keeps a
+	// committed delete from slipping past the rebuilt .idx.
+	defer v.LockDeletionJournal()()
+
 	// write .idx file from .ecx and .ecj files
 	if err := erasure_coding.WriteIdxFileFromEcIndex(indexBaseFileName); err != nil {
 		return nil, fmt.Errorf("WriteIdxFileFromEcIndex %s: %v", v.IndexBaseFileName(), err)
@@ -1106,17 +1646,6 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		removeBitrotSidecars(indexBaseFileName)
 	}
 
-	var volumeLocation *storage.DiskLocation
-	for _, location := range vs.store.Locations {
-		if candidate, found := location.FindEcVolume(needle.VolumeId(req.VolumeId)); found && candidate == v {
-			volumeLocation = location
-			break
-		}
-	}
-	if volumeLocation == nil {
-		return nil, fmt.Errorf("ec volume %d location not found for offline compaction", req.VolumeId)
-	}
-
 	if err := vs.store.CompactVolumeFiles(
 		needle.VolumeId(req.VolumeId),
 		v.Collection,
@@ -1126,6 +1655,13 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 		0,
 		vs.compactionBytePerSecond,
 	); err != nil {
+		// Benign only when the swap never started or was settled: a surviving
+		// .cpc marker means the commit was decided but the renames could not
+		// be reconciled, so .dat/.idx may be a mismatched pair — fail the
+		// decode and let the caller keep the shards.
+		if util.FileExists(dataBaseFileName + ".cpc") {
+			return nil, fmt.Errorf("CompactVolumeFiles %s: %w", dataBaseFileName, err)
+		}
 		glog.Errorf("CompactVolumeFiles %s: %v", dataBaseFileName, err)
 	}
 
@@ -1156,6 +1692,17 @@ func (vs *VolumeServer) VolumeEcShardsToVolume(ctx context.Context, req *volume_
 // as an EC/normal twin in one directory.
 func (vs *VolumeServer) adoptStagedVolume(req *volume_server_pb.VolumeEcShardsToVolumeRequest) (*volume_server_pb.VolumeEcShardsToVolumeResponse, error) {
 	vid := needle.VolumeId(req.VolumeId)
+
+	// Same window as VolumeMount: the renames and the mount below register
+	// the volume, and an in-flight copy of it rewrites the destination
+	// files. The check shares the copy's guard through the mount.
+	guard := vs.volumeCopyGuard(req.VolumeId)
+	guard.Lock()
+	defer guard.Unlock()
+	if guard.copying {
+		return nil, status.Errorf(codes.Unavailable, "volume %d is being copied", req.VolumeId)
+	}
+
 	if vs.store.GetVolume(vid) != nil {
 		return nil, fmt.Errorf("staged volume %d already exists on this server", req.VolumeId)
 	}
@@ -1200,7 +1747,7 @@ func (vs *VolumeServer) adoptStagedVolume(req *volume_server_pb.VolumeEcShardsTo
 	}
 	os.Remove(noteFile)
 
-	if err := vs.store.MountVolume(vid); err != nil {
+	if err := vs.store.MountVolumeClaimed(vid, &req.Collection); err != nil {
 		return nil, fmt.Errorf("mount staged volume %d: %w", req.VolumeId, err)
 	}
 	glog.V(0).Infof("VolumeEcShardsToVolume: adopted decoded volume %d from staging (%s)", req.VolumeId, base)
@@ -1220,6 +1767,7 @@ func (vs *VolumeServer) VolumeEcShardsInfo(ctx context.Context, req *volume_serv
 	// DiskLocation.FindEcVolume.
 	var primary *erasure_coding.EcVolume
 	var seenShards erasure_coding.ShardBits
+	var servedRun int64
 	shardInfos := make([]*volume_server_pb.EcShardInfo, 0, erasure_coding.MaxShardCount)
 	for _, location := range vs.store.Locations {
 		ecv, ok := location.FindEcVolume(vid)
@@ -1229,7 +1777,15 @@ func (vs *VolumeServer) VolumeEcShardsInfo(ctx context.Context, req *volume_serv
 		if primary == nil {
 			primary = ecv
 		}
-		for _, s := range ecv.Shards {
+		shards := ecv.Shards
+		if len(shards) > 0 && ecv.EncodeTsNs != 0 {
+			if servedRun == 0 {
+				servedRun = ecv.EncodeTsNs
+			} else if servedRun != ecv.EncodeTsNs {
+				servedRun = erasure_coding.MixedEncodeRuns
+			}
+		}
+		for _, s := range shards {
 			if seenShards.Has(s.ShardId) {
 				continue
 			}
@@ -1263,11 +1819,16 @@ func (vs *VolumeServer) VolumeEcShardsInfo(ctx context.Context, req *volume_serv
 	// the only way a coordinator can tell a holder that understands the
 	// uniform block layout from one that dropped the unknown .vif field on the
 	// floor and mounted the volume as legacy.
+	encodeTsNs := primary.EncodeTsNs
+	if servedRun == erasure_coding.MixedEncodeRuns {
+		encodeTsNs = servedRun
+	}
 	var ecShardConfig *volume_server_pb.EcShardConfig
 	if primary.ECContext != nil {
 		ecShardConfig = &volume_server_pb.EcShardConfig{
 			DataShards:   uint32(primary.ECContext.DataShards),
 			ParityShards: uint32(primary.ECContext.ParityShards),
+			EncodeTsNs:   encodeTsNs,
 			BlockSize:    primary.ECContext.BlockSize,
 		}
 	}

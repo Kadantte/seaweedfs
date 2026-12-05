@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/fips140"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/tls"
@@ -258,6 +259,9 @@ func normalizeThumbprints(in []string) map[string]struct{} {
 // self-signed deployments and skip-verify test setups. When the chain has not
 // been built (InsecureSkipVerify), we fall back to PeerCertificates.
 func verifyThumbprintMatch(cs tls.ConnectionState, expected map[string]struct{}) error {
+	if fips140.Enforced() {
+		return fmt.Errorf("OIDC TLS thumbprints are SHA-1, which GODEBUG=fips140=only refuses")
+	}
 	candidates := collectThumbprintCandidates(cs)
 	for _, c := range candidates {
 		sum := sha1.Sum(c.Raw)
@@ -318,8 +322,23 @@ type JWK struct {
 func NewOIDCProvider(name string) *OIDCProvider {
 	return &OIDCProvider{
 		name:       name,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{Timeout: 30 * time.Second, CheckRedirect: refuseDowngradeRedirect},
 	}
+}
+
+// refuseDowngradeRedirect is the redirect policy of the client that fetches
+// discovery documents and signing keys: a request that began over https may
+// not be redirected to plain http, where anyone on the network path could
+// substitute the keys and mint tokens STS accepts. It otherwise keeps
+// net/http's default limit of 10 redirects.
+func refuseDowngradeRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing redirect from %s to non-https %s", via[0].URL.Redacted(), req.URL.Redacted())
+	}
+	return nil
 }
 
 // Name returns the provider name
@@ -333,6 +352,14 @@ func (p *OIDCProvider) GetIssuer() string {
 		return ""
 	}
 	return p.config.Issuer
+}
+
+// GetRoleMapping returns the configured claim-to-role mapping, or nil
+func (p *OIDCProvider) GetRoleMapping() *providers.RoleMapping {
+	if p.config == nil {
+		return nil
+	}
+	return p.config.RoleMapping
 }
 
 // Initialize initializes the OIDC provider with configuration
@@ -407,10 +434,14 @@ func (p *OIDCProvider) Initialize(config interface{}) error {
 
 	transport := &http.Transport{
 		TLSClientConfig: tlsConfig,
+		// A replaced provider drops its transport without a close; bound
+		// idle connections so they cannot linger with their goroutines.
+		IdleConnTimeout: 90 * time.Second,
 	}
 	p.httpClient = &http.Client{
-		Timeout:   30 * time.Second,
-		Transport: transport,
+		Timeout:       30 * time.Second,
+		Transport:     transport,
+		CheckRedirect: refuseDowngradeRedirect,
 	}
 
 	// For testing, we'll skip the actual OIDC client initialization
@@ -545,6 +576,7 @@ func (p *OIDCProvider) Authenticate(ctx context.Context, token string) (*provide
 		Issuer:        claims.Issuer,
 		PrincipalTags: filterPrincipalTags(extractPrincipalTags(claims.Claims), p.config.AllowedPrincipalTagKeys),
 		ClaimPolicies: extractClaimPolicies(claims.Claims, p.config.PolicyClaim),
+		MappedRoles:   roles,
 	}
 
 	// Pass the token expiration to limit session duration
@@ -665,7 +697,8 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 		return nil, fmt.Errorf("failed to get public key: %v", err)
 	}
 
-	// Parse and validate token with proper signature verification
+	// Parse and validate token with proper signature verification. exp is
+	// required: without it a leaked token could mint STS sessions forever.
 	claims := jwt.MapClaims{}
 	validatedToken, err := jwt.ParseWithClaims(token, claims, func(token *jwt.Token) (interface{}, error) {
 		// Verify signing method
@@ -675,7 +708,7 @@ func (p *OIDCProvider) ValidateToken(ctx context.Context, token string) (*provid
 		default:
 			return nil, fmt.Errorf("unsupported signing method: %v", token.Header["alg"])
 		}
-	})
+	}, jwt.WithExpirationRequired())
 
 	if err != nil {
 		// Use JWT library's typed errors for robust error checking
@@ -969,6 +1002,13 @@ func (p *OIDCProvider) fetchDiscoveryJWKSUri(ctx context.Context, discoveryURL s
 	// has one.
 	if strings.TrimSuffix(doc.Issuer, "/") != strings.TrimSuffix(p.config.Issuer, "/") {
 		return "", fmt.Errorf("discovery issuer %q does not match configured issuer %q", doc.Issuer, p.config.Issuer)
+	}
+
+	// An https issuer's keys must come over https too; otherwise the issuer's
+	// TLS protects nothing. Refused here, discovery falls back to the
+	// issuer's own /.well-known/jwks.json.
+	if strings.HasPrefix(p.config.Issuer, "https://") && !strings.HasPrefix(doc.JWKSUri, "https://") {
+		return "", fmt.Errorf("discovery jwks_uri %q is not https for https issuer %q", doc.JWKSUri, p.config.Issuer)
 	}
 
 	return doc.JWKSUri, nil

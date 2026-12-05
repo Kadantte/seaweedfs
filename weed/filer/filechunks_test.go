@@ -14,6 +14,16 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
+func TestChunkViewStringOmitsCipherKey(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	cv := &ChunkView{FileId: "1,aaa", CipherKey: key}
+	for _, format := range []string{"%v", "%+v", "%s"} {
+		got := fmt.Sprintf(format, cv)
+		assert.NotContains(t, got, string(key), "format %s", format)
+		assert.Contains(t, got, cv.FileId, "format %s", format)
+	}
+}
+
 func TestCompactFileChunks(t *testing.T) {
 	chunks := []*filer_pb.FileChunk{
 		{Offset: 10, Size: 100, FileId: "abc", ModifiedTsNs: 50},
@@ -22,7 +32,10 @@ func TestCompactFileChunks(t *testing.T) {
 		{Offset: 110, Size: 200, FileId: "jkl", ModifiedTsNs: 300},
 	}
 
-	compacted, garbage := CompactFileChunks(context.Background(), nil, chunks)
+	compacted, garbage, err := CompactFileChunks(context.Background(), nil, chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(compacted) != 3 {
 		t.Fatalf("unexpected compacted: %d", len(compacted))
@@ -55,7 +68,10 @@ func TestCompactFileChunks2(t *testing.T) {
 		})
 	}
 
-	compacted, garbage := CompactFileChunks(context.Background(), nil, chunks)
+	compacted, garbage, err := CompactFileChunks(context.Background(), nil, chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(compacted) != 4 {
 		t.Fatalf("unexpected compacted: %d", len(compacted))
@@ -427,7 +443,10 @@ func TestChunksReading(t *testing.T) {
 			// continue
 		}
 		log.Printf("++++++++++ read test case %d ++++++++++++++++++++", i)
-		chunks := ViewFromChunks(context.Background(), nil, testcase.Chunks, testcase.Offset, testcase.Size)
+		chunks, err := ViewFromChunks(context.Background(), nil, testcase.Chunks, testcase.Offset, testcase.Size)
+		if err != nil {
+			t.Fatal(err)
+		}
 		x := -1
 		for c := chunks.Front(); c != nil; c = c.Next {
 			x++
@@ -474,7 +493,9 @@ func BenchmarkCompactFileChunks(b *testing.B) {
 	}
 
 	for n := 0; n < b.N; n++ {
-		CompactFileChunks(context.Background(), nil, chunks)
+		if _, _, err := CompactFileChunks(context.Background(), nil, chunks); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -563,9 +584,86 @@ func TestCompactFileChunks3(t *testing.T) {
 		{Offset: 300, Size: 100, FileId: "def", ModifiedTsNs: 200},
 	}
 
-	compacted, _ := CompactFileChunks(context.Background(), nil, chunks)
+	compacted, _, err := CompactFileChunks(context.Background(), nil, chunks)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(compacted) != 4 {
 		t.Fatalf("unexpected compacted: %d", len(compacted))
+	}
+}
+
+func TestSeparateGarbageChunksNilVisibles(t *testing.T) {
+	chunks := []*filer_pb.FileChunk{
+		{Offset: 10, Size: 100, FileId: "abc", ModifiedTsNs: 50},
+	}
+	compacted, garbage := SeparateGarbageChunks(nil, chunks)
+	if len(compacted) != 1 || len(garbage) != 0 {
+		t.Fatalf("expected fallback to original chunks with nil garbage")
+	}
+}
+
+func TestViewFromVisibleIntervalsNilVisibles(t *testing.T) {
+	views := ViewFromVisibleIntervals(nil, 0, 100)
+	if views == nil || views.Front() != nil {
+		t.Fatalf("expected empty interval list")
+	}
+}
+
+func TestViewFromChunksPropagatesError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	chunks := []*filer_pb.FileChunk{
+		{Offset: 0, Size: 100, FileId: "abc", ModifiedTsNs: 50, IsChunkManifest: true},
+	}
+	views, err := ViewFromChunks(ctx, nil, chunks, 0, math.MaxInt64)
+	if err == nil {
+		t.Fatal("expected error on cancelled context")
+	}
+	if views != nil {
+		t.Fatalf("expected nil views on error, got %v", views)
+	}
+}
+
+// An entry without a stored MD5 and without chunks has its bytes inline,
+// possibly none: a mount writes one for an empty file. Its ETag is the MD5 of
+// those bytes, the same as when the filer stored the content itself, and not
+// the chunk form for zero chunks ("...-0").
+func TestETagOfAnEntryWithoutChunks(t *testing.T) {
+	const md5OfNothing = "d41d8cd98f00b204e9800998ecf8427e"
+	const md5OfHello = "5d41402abc4b2a76b9719d911017c592"
+	oneChunk := []*filer_pb.FileChunk{{FileId: "1,1", Size: 5, ETag: "XUFAKrxLKna5cZ2REBfFkg=="}}
+
+	tests := []struct {
+		name  string
+		entry *filer_pb.Entry
+		want  string
+	}{
+		{"empty file", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, md5OfNothing},
+		{"empty file, no attributes", &filer_pb.Entry{}, md5OfNothing},
+		{"inline content", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{FileSize: 5}}, md5OfHello},
+		{"inline content, size not set", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{}}, md5OfHello},
+		{"a stored MD5 wins", &filer_pb.Entry{Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{Md5: []byte{0xab, 0xcd}}}, "abcd"},
+		{"one chunk", &filer_pb.Entry{Chunks: oneChunk, Attributes: &filer_pb.FuseAttributes{FileSize: 5}}, md5OfHello},
+		// a hole no chunk covers is not inline content: the chunk form stays
+		{"a hole only", &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 4096}}, md5OfNothing + "-0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ETag(tt.entry); got != tt.want {
+				t.Errorf("ETag() = %q, want %q", got, tt.want)
+			}
+			// the filer's own entry gives the same
+			fsEntry := &Entry{Content: tt.entry.Content, Chunks: tt.entry.Chunks}
+			if tt.entry.Attributes != nil {
+				fsEntry.Attr.Md5 = tt.entry.Attributes.Md5
+				fsEntry.Attr.FileSize = tt.entry.Attributes.FileSize
+			}
+			if got := ETagEntry(fsEntry); got != tt.want {
+				t.Errorf("ETagEntry() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

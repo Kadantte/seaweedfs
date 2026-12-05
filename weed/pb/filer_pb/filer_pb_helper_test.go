@@ -1,11 +1,36 @@
 package filer_pb
 
 import (
+	"errors"
 	"os"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
+
+func TestAssignVolumeResponseError(t *testing.T) {
+	if err := AssignVolumeResponseError(&AssignVolumeResponse{FileId: "3,01"}); err != nil {
+		t.Fatalf("success response: err = %v, want nil", err)
+	}
+
+	// A filer that predates error_code: the text survives, no sentinel is implied.
+	err := AssignVolumeResponseError(&AssignVolumeResponse{Error: "assign volume: no free volumes"})
+	if err == nil || err.Error() != "assign volume: no free volumes" {
+		t.Fatalf("uncoded response: err = %v, want the filer's text", err)
+	}
+	if errors.Is(err, ErrReadOnly) {
+		t.Fatal("uncoded response must not match ErrReadOnly")
+	}
+
+	msg := "assign volume: read only: /buckets/b (e.g. bucket over quota)"
+	err = AssignVolumeResponseError(&AssignVolumeResponse{Error: msg, ErrorCode: FilerError_READ_ONLY})
+	if !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("READ_ONLY response: err = %v, want ErrReadOnly", err)
+	}
+	if err.Error() != msg {
+		t.Fatalf("READ_ONLY response: message = %q, want %q", err.Error(), msg)
+	}
+}
 
 func TestIsDirectoryKeyObject(t *testing.T) {
 	chunk := []*FileChunk{{FileId: "1,01", Size: 75}}
@@ -57,5 +82,19 @@ func TestMarkPrefixObject(t *testing.T) {
 	delete(entry.Extended, s3_constants.SeaweedFSPrefixObject)
 	if entry.IsPrefixObject() || entry.IsDirectoryKeyObject() {
 		t.Error("a demoted directory names no key")
+	}
+}
+
+// A symlink copied onto a key other keys are nested under becomes that
+// directory's prefix object. The directory keeps no other type bit: with the
+// symlink's as well, a mount shows it as a regular file.
+func TestMarkPrefixObjectDropsOtherTypeBits(t *testing.T) {
+	entry := &Entry{Name: "foo", Attributes: &FuseAttributes{FileMode: uint32(os.ModeSymlink | 0660), SymlinkTarget: "bar"}}
+	entry.MarkPrefixObject()
+	if mode := os.FileMode(entry.Attributes.FileMode); mode != os.ModeDir|0771 {
+		t.Errorf("FileMode = %v, want %v", mode, os.ModeDir|0771)
+	}
+	if target := entry.Attributes.SymlinkTarget; target != "" {
+		t.Errorf("SymlinkTarget = %q, want none on a directory", target)
 	}
 }

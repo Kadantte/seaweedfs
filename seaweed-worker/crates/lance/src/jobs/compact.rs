@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use lance::dataset::optimize::{compact_files, CompactionOptions};
+use lance::dataset::optimize::{CompactionOptions, compact_files};
 use seaweed_worker_core::config_form::{form, int_or, int_value, number_field, string_value};
 use seaweed_worker_core::pb::{
     ConfigValue, DetectionComplete, DetectionProposals, ExecuteJobRequest, JobCompleted,
@@ -12,9 +13,10 @@ use seaweed_worker_core::pb::{
 use seaweed_worker_core::{DetectionSender, ExecutionSender, JobHandler};
 use tracing::warn;
 
-use crate::catalog::{parse_id, NamespaceClient};
+use crate::admin_cluster::AdminCluster;
+use crate::catalog::parse_id;
 use crate::dataset;
-use crate::jobs::{clamp, observation, string_list, table_id, FORMAT};
+use crate::jobs::{FORMAT, clamp, observation, string_list, table_id};
 
 pub const JOB_TYPE: &str = "lance_compact";
 
@@ -33,16 +35,14 @@ const MIN_FRAGMENTS_CEILING: i64 = 4096;
 /// Lance writes one fragment per write batch, so a table fed by small appends
 /// accumulates small files the same way an Iceberg table does.
 pub struct CompactHandler {
-    namespace_url: String,
-    fallback: dataset::FallbackOptions,
+    cluster: Arc<AdminCluster>,
     metrics: Option<crate::metrics::LanceMetrics>,
 }
 
 impl CompactHandler {
-    pub fn new(namespace_url: String) -> Self {
+    pub fn new(cluster: Arc<AdminCluster>) -> Self {
         Self {
-            namespace_url,
-            fallback: dataset::FallbackOptions::new(),
+            cluster,
             metrics: None,
         }
     }
@@ -50,16 +50,6 @@ impl CompactHandler {
     pub fn with_metrics(mut self, metrics: Option<crate::metrics::LanceMetrics>) -> Self {
         self.metrics = metrics;
         self
-    }
-
-    /// Storage options to use where the namespace vends none.
-    pub fn with_fallback(mut self, fallback: dataset::FallbackOptions) -> Self {
-        self.fallback = fallback;
-        self
-    }
-
-    fn client(&self) -> NamespaceClient {
-        NamespaceClient::new(self.namespace_url.clone())
     }
 }
 
@@ -138,14 +128,15 @@ impl JobHandler for CompactHandler {
             MIN_FRAGMENTS_FLOOR,
             MIN_FRAGMENTS_CEILING,
         ) as usize;
-        let client = self.client();
+        let client = self.cluster.client()?;
+        let storage = self.cluster.storage()?;
         let tables = client.list_all_tables().await?;
 
         let mut proposals = Vec::new();
         let mut observations = Vec::new();
         for encoded in &tables {
             let id = parse_id(encoded);
-            let table = match dataset::open(&client, &id, &self.fallback).await {
+            let table = match dataset::open(&client, &id, &storage).await {
                 Ok(table) => table,
                 Err(err) => {
                     // A table that cannot be opened is the next run's problem,
@@ -232,6 +223,8 @@ impl JobHandler for CompactHandler {
             success: true,
             error_message: String::new(),
             total_proposals: total,
+            skipped_reason: String::new(),
+            eligible_after: None,
         })?;
         Ok(())
     }
@@ -257,10 +250,11 @@ impl JobHandler for CompactHandler {
             TARGET_ROWS_CEILING,
         ) as usize;
 
-        let client = self.client();
+        let client = self.cluster.client()?;
+        let storage = self.cluster.storage()?;
         // Re-resolve rather than trusting the location detection saw: the table
         // may have been repointed, and the vended credentials have expired.
-        let mut table = dataset::open(&client, &id, &self.fallback).await?;
+        let mut table = dataset::open(&client, &id, &storage).await?;
         let before = table.stats().await?;
 
         sender.send_progress(JobProgressUpdate {

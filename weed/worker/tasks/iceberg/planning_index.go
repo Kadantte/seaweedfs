@@ -30,6 +30,9 @@ type planningIndex struct {
 type planningIndexCompaction struct {
 	ConfigHash string `json:"configHash"`
 	Eligible   bool   `json:"eligible"`
+	// RecheckAfterMs: an open time partition was held back (spatial_open.go) and is released then; past it the cached answer
+	// is stale even when the table has not changed
+	RecheckAfterMs int64 `json:"recheckAfterMs,omitempty"`
 }
 
 type planningIndexRewriteManifests struct {
@@ -55,6 +58,9 @@ type tableMetadataEnvelope struct {
 type tableState struct {
 	Metadata         table.Metadata
 	MetadataFileName string
+	// MetadataLocation is the record's metadata file pointer, and the only
+	// copy for a commit that outgrew the request-size limit.
+	MetadataLocation string
 	// DataPath is the bucket-relative directory holding metadata/ and data/.
 	DataPath      string
 	PlanningIndex *planningIndex
@@ -91,13 +97,15 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 	if envelope.Format != "" && envelope.Format != s3tables.FormatIceberg {
 		return nil, fmt.Errorf("%w: %s", errForeignFormat, envelope.Format)
 	}
-	if envelope.Metadata == nil || len(envelope.Metadata.FullMetadata) == 0 {
+	var meta table.Metadata
+	if envelope.Metadata != nil && len(envelope.Metadata.FullMetadata) > 0 {
+		parsed, err := table.ParseMetadataBytes(envelope.Metadata.FullMetadata)
+		if err != nil {
+			return nil, fmt.Errorf("parse iceberg metadata: %w", err)
+		}
+		meta = parsed
+	} else if envelope.MetadataLocation == "" {
 		return nil, fmt.Errorf("no fullMetadata in table xattr")
-	}
-
-	meta, err := table.ParseMetadataBytes(envelope.Metadata.FullMetadata)
-	if err != nil {
-		return nil, fmt.Errorf("parse iceberg metadata: %w", err)
 	}
 
 	var index *planningIndex
@@ -115,6 +123,7 @@ func parseTableMetadataEnvelope(metadataBytes []byte, bucketName, tablePath stri
 	return &tableState{
 		Metadata:         meta,
 		MetadataFileName: metadataFileName,
+		MetadataLocation: envelope.MetadataLocation,
 		DataPath:         tableDataPath(bucketName, tablePath, envelope.MetadataLocation),
 		PlanningIndex:    index,
 	}, nil
@@ -152,6 +161,9 @@ func (idx *planningIndex) compactionEligible(config Config) (bool, bool) {
 	if idx.Compaction.ConfigHash != compactionPlanningConfigHash(config) {
 		return false, false
 	}
+	if idx.Compaction.RecheckAfterMs > 0 && time.Now().UnixMilli() >= idx.Compaction.RecheckAfterMs {
+		return false, false
+	}
 	return idx.Compaction.Eligible, true
 }
 
@@ -166,9 +178,14 @@ func (idx *planningIndex) rewriteManifestsEligible(config Config) (bool, bool) {
 }
 
 func compactionPlanningConfigHash(config Config) string {
-	return fmt.Sprintf("target=%d|min=%d|strategy=%s|sortcap=%d",
-		config.TargetFileSizeBytes, config.MinInputFiles,
-		config.RewriteStrategy, config.SortMaxInputBytes)
+	// The open-partition hold and grace change which bins are eligible, and so does the spatial plan (its sort cap and
+	// file order), so a cached answer must not survive a change of any of them. A change of the table property
+	// seaweedfs.compaction.spatial-column is not seen here: the index is keyed on the snapshot, so that waits for the
+	// next write.
+	return fmt.Sprintf("target=%d|min=%d|delratio=%d|applydeletes=%t|strategy=%s|sortcap=%d|hold=%t|grace=%d|spatial=%t",
+		config.TargetFileSizeBytes, config.MinInputFiles, config.DeleteRatioThresholdPercent, config.ApplyDeletes,
+		config.RewriteStrategy, config.SortMaxInputBytes,
+		config.SpatialHoldOpenPartitions, int64(config.SpatialOpenPartitionGrace/time.Second), config.SpatialClustering)
 }
 
 func operationRequested(ops []string, wanted string) bool {
@@ -220,13 +237,16 @@ func buildPlanningIndexFromManifests(
 	}
 
 	if operationRequested(ops, "compact") {
-		eligible, err := hasEligibleCompaction(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
+		eligible, release, err := compactionEligibility(ctx, filerClient, bucketName, dataPath, manifests, config, meta, nil)
 		if err != nil {
 			return nil, err
 		}
 		index.Compaction = &planningIndexCompaction{
 			ConfigHash: compactionPlanningConfigHash(config),
 			Eligible:   eligible,
+		}
+		if !release.IsZero() {
+			index.Compaction.RecheckAfterMs = release.UnixMilli()
 		}
 	}
 

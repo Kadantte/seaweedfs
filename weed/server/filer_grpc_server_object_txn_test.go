@@ -2,8 +2,11 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,6 +226,90 @@ func TestObjectTransactionPreconditionAborts(t *testing.T) {
 	}
 	if _, ok := store.entries["/buckets/b/obj"]; !ok {
 		t.Errorf("object must survive a failed precondition")
+	}
+}
+
+// A mutation's own precondition is checked under the same lock just before the
+// mutation applies; a failure aborts the transaction at that mutation and is
+// reported through failed_mutation, leaving earlier mutations' work visible.
+func TestObjectTransactionMutationCondition(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, store := newTxnTestServer(t, map[string]*filer.Entry{
+		"/buckets/bkt/obj": {
+			Attr: filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644},
+		},
+	})
+
+	mkReq := func() *filer_pb.ObjectTransactionRequest {
+		return &filer_pb.ObjectTransactionRequest{
+			LockKey: "/buckets/bkt/obj",
+			Mutations: []*filer_pb.ObjectMutation{
+				{Type: filer_pb.ObjectMutation_PUT, Directory: "/buckets/bkt", Entry: &filer_pb.Entry{
+					Name:       "other",
+					Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 2},
+				}, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+					{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS},
+				}}, ConditionKey: "/buckets/bkt/obj"},
+				{Type: filer_pb.ObjectMutation_DELETE, Directory: "/buckets/bkt", Name: "obj"},
+			},
+		}
+	}
+
+	resp, err := fs.ObjectTransaction(context.Background(), mkReq())
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("want PRECONDITION_FAILED, got %v (%q)", resp.ErrorCode, resp.Error)
+	}
+	if resp.FailedMutation == nil || *resp.FailedMutation != 0 {
+		t.Fatalf("want failed_mutation=0, got %v", resp.FailedMutation)
+	}
+	if _, ok := store.entries["/buckets/bkt/other"]; ok {
+		t.Errorf("PUT whose condition failed must not store an entry")
+	}
+	if _, ok := store.entries["/buckets/bkt/obj"]; !ok {
+		t.Errorf("a failed mutation condition must abort before later mutations run")
+	}
+
+	// With the slot absent the same transaction applies both mutations.
+	delete(store.entries, "/buckets/bkt/obj")
+	resp, err = fs.ObjectTransaction(context.Background(), mkReq())
+	if err != nil || resp.Error != "" {
+		t.Fatalf("txn failed: err=%v resp=%q", err, resp.Error)
+	}
+	if _, ok := store.entries["/buckets/bkt/other"]; !ok {
+		t.Errorf("condition satisfied: PUT entry missing")
+	}
+}
+
+// The request-level condition keeps reporting no failed_mutation, so callers
+// can tell it apart from a mutation's own guard.
+func TestObjectTransactionMutationConditionVsRequest(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, _ := newTxnTestServer(t, map[string]*filer.Entry{
+		"/buckets/bkt/obj": {
+			Attr: filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644},
+		},
+	})
+
+	resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+		LockKey: "/buckets/bkt/obj",
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+			{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS},
+		}},
+		Mutations: []*filer_pb.ObjectMutation{
+			{Type: filer_pb.ObjectMutation_DELETE, Directory: "/buckets/bkt", Name: "obj"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("want PRECONDITION_FAILED, got %v (%q)", resp.ErrorCode, resp.Error)
+	}
+	if resp.FailedMutation != nil {
+		t.Fatalf("request-level failure must not set failed_mutation, got %d", *resp.FailedMutation)
 	}
 }
 
@@ -769,11 +856,11 @@ func TestObjectTransactionRouteKeyOwnerAppliesLocally(t *testing.T) {
 	}
 }
 
-// A forwarded transaction (is_moved) applies locally even when the ring names a
-// different owner: is_moved bounds forwarding to a single hop, so two filers that
-// disagree on the owner during a ring change cannot loop. If is_moved were
-// ignored, this would attempt to dial the bogus owner instead of applying.
-func TestObjectTransactionIsMovedSkipsForward(t *testing.T) {
+// A forwarded transaction (is_moved over a ring member's connection) on a
+// filer whose ring names a different owner is refused, neither applied under
+// this filer's lock nor forwarded again, so two filers that disagree on the
+// owner during a ring change can neither both apply it nor loop.
+func TestObjectTransactionIsMovedRefusedByNonOwner(t *testing.T) {
 	self := pb.ServerAddress("localhost:1")
 	other := pb.ServerAddress("localhost:2")
 	fs, store := newTxnTestServer(t, map[string]*filer.Entry{
@@ -781,7 +868,7 @@ func TestObjectTransactionIsMovedSkipsForward(t *testing.T) {
 	})
 	withRing(fs, self, other) // ring owner is "other", not self
 
-	resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+	_, err := fs.ObjectTransaction(ringPeerCtx(), &filer_pb.ObjectTransactionRequest{
 		LockKey:  "/buckets/b/obj",
 		RouteKey: "s3.object.write:/buckets/b/obj",
 		IsMoved:  true,
@@ -790,18 +877,16 @@ func TestObjectTransactionIsMovedSkipsForward(t *testing.T) {
 			SetExtended: map[string][]byte{"X-Amz-Meta-k": []byte("v")},
 		}},
 	})
-	if err != nil || resp.Error != "" {
-		t.Fatalf("txn failed: err=%v resp=%q", err, resp.Error)
+	if !isNotWriteOwner(err) {
+		t.Fatalf("a forwarded txn on a non-owner must be refused as not the write owner, got err=%v", err)
 	}
-	if string(store.entries["/buckets/b/obj"].Extended["X-Amz-Meta-k"]) != "v" {
-		t.Errorf("forwarded txn should apply locally: %v", store.entries["/buckets/b/obj"].Extended)
+	if _, set := store.entries["/buckets/b/obj"].Extended["X-Amz-Meta-k"]; set {
+		t.Errorf("a refused txn must not apply: %v", store.entries["/buckets/b/obj"].Extended)
 	}
 }
 
 // End-to-end forward hop: a non-owner filer dials the ring owner and the owner
-// applies the transaction. The owner's own ring points back at the (bogus)
-// sender, so it would re-forward and fail to dial unless is_moved is set on the
-// forwarded request — making this also assert that one-hop bound over the wire.
+// applies the transaction.
 func TestObjectTransactionForwardsToOwner(t *testing.T) {
 	owner, ownerStore := newTxnTestServer(t, map[string]*filer.Entry{
 		"/buckets/b/obj": {FullPath: "/buckets/b/obj", Attr: filer.Attr{Inode: 1, Mode: 0644}},
@@ -817,9 +902,7 @@ func TestObjectTransactionForwardsToOwner(t *testing.T) {
 	ownerAddr := pb.NewServerAddressWithGrpcPort(lis.Addr().String(), port)
 	sender := pb.ServerAddress("127.0.0.1:1") // bogus: nothing listens here
 
-	// owner's ring points back at the sender; only is_moved keeps it from
-	// re-forwarding to (and failing to dial) that bogus address.
-	withRing(owner, ownerAddr, sender)
+	withRing(owner, ownerAddr, ownerAddr)
 	owner.grpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
 
 	srv := grpc.NewServer()
@@ -844,10 +927,474 @@ func TestObjectTransactionForwardsToOwner(t *testing.T) {
 	if err != nil || resp.Error != "" {
 		t.Fatalf("forwarded txn failed: err=%v resp=%q", err, resp.Error)
 	}
+	if resp.LogTsNs == 0 {
+		t.Errorf("forwarded txn should carry the owner's log_ts_ns")
+	}
 	if string(ownerStore.entries["/buckets/b/obj"].Extended["X-Amz-Meta-k"]) != "v" {
 		t.Errorf("owner should have applied the forwarded mutation: %v", ownerStore.entries["/buckets/b/obj"].Extended)
 	}
 	if _, ok := selfStore.entries["/buckets/b/obj"]; ok {
 		t.Errorf("non-owner must forward, not apply locally")
+	}
+}
+
+// A failover replay carries the same request_id. Under the path lock the owner
+// replays the recorded outcome instead of re-applying the mutations over a
+// newer entry.
+func TestObjectTransactionRequestIdDedupesReplay(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, store := newTxnTestServer(t, nil)
+
+	put := func(etag string) *filer_pb.ObjectMutation {
+		return &filer_pb.ObjectMutation{
+			Type:      filer_pb.ObjectMutation_PUT,
+			Directory: "/buckets/bkt",
+			Entry: &filer_pb.Entry{
+				Name:       "obj",
+				Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 1},
+				Extended:   map[string][]byte{"etag": []byte(etag)},
+			},
+		}
+	}
+	txn := func(requestID, etag string) *filer_pb.ObjectTransactionRequest {
+		return &filer_pb.ObjectTransactionRequest{
+			LockKey:   "/buckets/bkt/obj",
+			RequestId: requestID,
+			Mutations: []*filer_pb.ObjectMutation{put(etag)},
+		}
+	}
+
+	respA, err := fs.ObjectTransaction(context.Background(), txn("req-a", "A"))
+	if err != nil || respA.Error != "" {
+		t.Fatalf("first put: err=%v resp=%q", err, respA.Error)
+	}
+
+	// a newer writer lands the same path
+	respB, err := fs.ObjectTransaction(context.Background(), txn("req-b", "B"))
+	if err != nil || respB.Error != "" {
+		t.Fatalf("second put: err=%v resp=%q", err, respB.Error)
+	}
+
+	// the replayed request replays A's outcome; the stored entry stays B
+	respReplay, err := fs.ObjectTransaction(context.Background(), txn("req-a", "A"))
+	if err != nil || respReplay.Error != "" {
+		t.Fatalf("replayed put: err=%v resp=%q", err, respReplay.Error)
+	}
+	entry := store.entries["/buckets/bkt/obj"]
+	if entry == nil {
+		t.Fatal("entry missing after replay")
+	}
+	if got := string(entry.Extended["etag"]); got != "B" {
+		t.Fatalf("replayed transaction re-applied the stale entry: etag = %q, want B", got)
+	}
+}
+
+// A recorded application-level failure replays to the retried request even
+// after the world changes enough for the condition to pass, and its mutation
+// still does not run.
+func TestObjectTransactionRequestIdReplaysRecordedError(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, store := newTxnTestServer(t, nil)
+
+	req := &filer_pb.ObjectTransactionRequest{
+		LockKey:   "/buckets/bkt/obj",
+		RequestId: "req-fail",
+		Condition: &filer_pb.WriteCondition{
+			Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}},
+		},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:      filer_pb.ObjectMutation_PUT,
+			Directory: "/buckets/bkt",
+			Entry: &filer_pb.Entry{
+				Name:       "obj",
+				Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 1},
+				Extended:   map[string][]byte{"etag": []byte("stale")},
+			},
+		}},
+	}
+
+	resp, err := fs.ObjectTransaction(context.Background(), req)
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("precondition: err=%v code=%v", err, resp.GetErrorCode())
+	}
+
+	// another writer lands the object the precondition wanted
+	other := &filer_pb.ObjectTransactionRequest{
+		LockKey:   "/buckets/bkt/obj",
+		RequestId: "req-other",
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:      filer_pb.ObjectMutation_PUT,
+			Directory: "/buckets/bkt",
+			Entry: &filer_pb.Entry{
+				Name:       "obj",
+				Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 2},
+				Extended:   map[string][]byte{"etag": []byte("live")},
+			},
+		}},
+	}
+	respOther, err := fs.ObjectTransaction(context.Background(), other)
+	if err != nil || respOther.Error != "" {
+		t.Fatalf("other put: err=%v resp=%q", err, respOther.Error)
+	}
+
+	// the retry replays the recorded failure instead of re-evaluating and
+	// overwriting the live entry
+	resp2, err := fs.ObjectTransaction(context.Background(), req)
+	if err != nil || resp2.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("replayed precondition: err=%v code=%v", err, resp2.GetErrorCode())
+	}
+	if got := string(store.entries["/buckets/bkt/obj"].Extended["etag"]); got != "live" {
+		t.Fatalf("replayed transaction overwrote the live entry: etag = %q", got)
+	}
+}
+
+// At capacity the cache drops new recordings rather than evicting a live
+// outcome a replay may still need.
+func TestObjectTransactionReplayCacheDropsNewAtCap(t *testing.T) {
+	fs, _ := newTxnTestServer(t, nil)
+	path := util.FullPath("/buckets/bkt/obj")
+	resp := &filer_pb.ObjectTransactionResponse{}
+
+	for i := 0; i < recentObjectTxnSweepCap; i++ {
+		fs.rememberObjectTxn(fmt.Sprintf("req-%d", i), path, resp)
+	}
+	fs.rememberObjectTxn("req-overflow", path, resp)
+
+	if _, found := fs.recentObjectTxn("req-0", path); !found {
+		t.Fatal("a live record was evicted to admit a new one")
+	}
+	if _, found := fs.recentObjectTxn("req-overflow", path); found {
+		t.Fatal("overflow record was recorded instead of dropped")
+	}
+	if len(fs.recentObjectTxns) > recentObjectTxnSweepCap {
+		t.Fatalf("cache exceeded cap: %d", len(fs.recentObjectTxns))
+	}
+}
+
+// A suspended-versioning conditional write falls back to the latest version
+// under the transaction lock: a real latest satisfies existence checks, and a
+// delete marker reads as absent.
+func TestObjectTransactionConditionFallbackResolvesLatestPointer(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	seed := func(latestName, marker string) map[string]*filer.Entry {
+		entries := map[string]*filer.Entry{
+			"/buckets/bkt/obj/.versions": {
+				Attr:     filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: 0755},
+				Extended: map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte(latestName)},
+			},
+		}
+		ext := map[string][]byte{s3_constants.ExtETagKey: []byte("abc")}
+		if marker != "" {
+			ext[s3_constants.ExtDeleteMarkerKey] = []byte(marker)
+		}
+		entries["/buckets/bkt/obj/.versions/"+latestName] = &filer.Entry{
+			Attr:     filer.Attr{Inode: 3, Mtime: now, Crtime: now, Mode: 0644},
+			Extended: ext,
+		}
+		return entries
+	}
+	req := func() *filer_pb.ObjectTransactionRequest {
+		return &filer_pb.ObjectTransactionRequest{
+			LockKey:         "/buckets/bkt/obj",
+			ConditionAltKey: "/buckets/bkt/obj/.versions",
+			Condition: &filer_pb.WriteCondition{
+				Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}},
+			},
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type:      filer_pb.ObjectMutation_PUT,
+				Directory: "/buckets/bkt",
+				Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 9}},
+			}},
+		}
+	}
+
+	fs, store := newTxnTestServer(t, seed("v_live", ""))
+	resp, err := fs.ObjectTransaction(context.Background(), req())
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("latest version present: err=%v code=%v, want precondition failed", err, resp.GetErrorCode())
+	}
+
+	fs, store = newTxnTestServer(t, seed("v_gone", "true"))
+	resp, err = fs.ObjectTransaction(context.Background(), req())
+	if err != nil || resp.Error != "" {
+		t.Fatalf("delete-marker latest: err=%v resp=%q, want applied", err, resp.Error)
+	}
+	if store.entries["/buckets/bkt/obj"] == nil {
+		t.Fatal("mutation did not apply over a delete-marker latest")
+	}
+}
+
+// A bare directory at the object path — left over when /bkt/obj/child was
+// created — is not the object, so the condition must fall back to the
+// .versions resolution instead of counting the directory as an existing key.
+func TestObjectTransactionConditionIgnoresDirectory(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	seed := func(marker string) map[string]*filer.Entry {
+		return map[string]*filer.Entry{
+			"/buckets/bkt/obj": {
+				Attr: filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0755 | os.ModeDir},
+			},
+			"/buckets/bkt/obj/.versions": {
+				Attr:     filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: 0755},
+				Extended: map[string][]byte{s3_constants.ExtLatestVersionFileNameKey: []byte("v1")},
+			},
+			"/buckets/bkt/obj/.versions/v1": {
+				Attr:     filer.Attr{Inode: 3, Mtime: now, Crtime: now, Mode: 0644},
+				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("abc"), s3_constants.ExtDeleteMarkerKey: []byte(marker)},
+			},
+		}
+	}
+	req := &filer_pb.ObjectTransactionRequest{
+		LockKey:         "/buckets/bkt/obj",
+		ConditionAltKey: "/buckets/bkt/obj/.versions",
+		Condition: &filer_pb.WriteCondition{
+			Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}},
+		},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:      filer_pb.ObjectMutation_PUT,
+			Directory: "/buckets/bkt",
+			Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 9}},
+		}},
+	}
+
+	fs, _ := newTxnTestServer(t, seed("true"))
+	resp, err := fs.ObjectTransaction(context.Background(), req)
+	if err != nil {
+		t.Fatalf("directory at key with delete-marker latest: %v", err)
+	}
+	// The condition must pass so the write reaches the type-conflict path;
+	// the directory itself rejects the PUT, which is the caller's business.
+	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("condition must not fail on a bare directory: resp=%q", resp.Error)
+	}
+	if !strings.Contains(resp.Error, "is a directory") {
+		t.Fatalf("want the dir/file type-conflict error, got %q", resp.Error)
+	}
+
+	fs, _ = newTxnTestServer(t, seed(""))
+	resp, err = fs.ObjectTransaction(context.Background(), req)
+	if err != nil || resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+		t.Fatalf("directory at key with live latest: err=%v code=%v, want precondition failed", err, resp.GetErrorCode())
+	}
+}
+
+// A suspended-versioning write clears the latest-version pointer and leaves
+// the null object at the regular path as current. The prefer-alt condition
+// must keep resolving against that object, not reject on the empty pointer.
+func TestObjectTransactionConditionPreferAltHonorsNullIsLatest(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	seed := map[string]*filer.Entry{
+		"/buckets/bkt/obj": {
+			Attr:     filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("nulletag")},
+		},
+		"/buckets/bkt/obj/.versions": {
+			Attr:     filer.Attr{Inode: 2, Mtime: now, Crtime: now, Mode: 0755},
+			Extended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+		},
+	}
+	req := &filer_pb.ObjectTransactionRequest{
+		LockKey:            "/buckets/bkt/obj",
+		ConditionAltKey:    "/buckets/bkt/obj/.versions",
+		ConditionPreferAlt: true,
+		Condition: &filer_pb.WriteCondition{
+			Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"nulletag"`}}},
+		},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:      filer_pb.ObjectMutation_PUT,
+			Directory: "/buckets/bkt",
+			Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix(), FileMode: 0644, Inode: 9}},
+		}},
+	}
+
+	fs, store := newTxnTestServer(t, seed)
+	resp, err := fs.ObjectTransaction(context.Background(), req)
+	if err != nil || resp.Error != "" {
+		t.Fatalf("null-is-latest: err=%v resp=%q, want applied", err, resp.Error)
+	}
+	if store.entries["/buckets/bkt/obj"] == nil {
+		t.Fatal("mutation did not apply over a null-is-latest .versions")
+	}
+}
+
+// A committed transaction returns the log position stamped under its lock,
+// ordered after an earlier write to the same path; a refused one returns 0.
+func TestObjectTransactionLogTsNs(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, _ := newTxnTestServer(t, map[string]*filer.Entry{
+		"/buckets/b/obj": {
+			Attr:     filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("abc")},
+		},
+	})
+	ctx := context.Background()
+
+	upd, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+		Directory: "/buckets/b",
+		Entry: &filer_pb.Entry{
+			Name:       "obj",
+			Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix() + 5, FileMode: 0644, Inode: 1},
+			Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("abc")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	if upd.LogTsNs == 0 {
+		t.Fatal("UpdateEntry returned no log_ts_ns")
+	}
+
+	txn := func(etag, mutationEtag string) *filer_pb.ObjectTransactionRequest {
+		m := &filer_pb.ObjectMutation{
+			Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "obj",
+			SetExtended: map[string][]byte{"X-Amz-Meta-k": []byte("v")},
+		}
+		if mutationEtag != "" {
+			m.Condition = one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{mutationEtag}})
+		}
+		return &filer_pb.ObjectTransactionRequest{
+			LockKey:   "/buckets/b/obj",
+			Condition: one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{etag}}),
+			Mutations: []*filer_pb.ObjectMutation{m},
+		}
+	}
+
+	resp, err := fs.ObjectTransaction(ctx, txn(`"abc"`, ""))
+	if err != nil || resp.Error != "" {
+		t.Fatalf("conditional txn: err=%v resp=%q", err, resp.GetError())
+	}
+	if resp.LogTsNs <= upd.LogTsNs {
+		t.Fatalf("txn log_ts_ns %d not after the preceding update's %d", resp.LogTsNs, upd.LogTsNs)
+	}
+
+	refused, err := fs.ObjectTransaction(ctx, txn(`"zzz"`, ""))
+	if err != nil {
+		t.Fatalf("refused txn: %v", err)
+	}
+	if refused.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || refused.LogTsNs != 0 {
+		t.Fatalf("refused txn: code %v log_ts_ns %d, want PRECONDITION_FAILED and 0", refused.ErrorCode, refused.LogTsNs)
+	}
+
+	refused, err = fs.ObjectTransaction(ctx, txn(`"abc"`, `"zzz"`))
+	if err != nil {
+		t.Fatalf("refused mutation: %v", err)
+	}
+	if refused.FailedMutation == nil || refused.LogTsNs != 0 {
+		t.Fatalf("refused mutation: failed_mutation %v log_ts_ns %d, want set and 0", refused.FailedMutation, refused.LogTsNs)
+	}
+}
+
+// With the wall clock behind stamps already issued, each transaction's stamp
+// still follows its own event and the previous transaction's stamp.
+func TestObjectTransactionLogTsNsClockBehind(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, store := newTxnTestServer(t, map[string]*filer.Entry{
+		"/buckets/b/obj": {Attr: filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644}},
+	})
+	prev := time.Now().Add(time.Hour).UnixNano()
+	fs.filer.LocalDeliveredThroughTsNs(prev)
+
+	for i := 0; i < 2; i++ {
+		resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+			LockKey: "/buckets/b/obj",
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "obj",
+				SetExtended: map[string][]byte{"X-Amz-Meta-k": []byte(strconv.Itoa(i))},
+			}},
+		})
+		if err != nil || resp.Error != "" {
+			t.Fatalf("txn %d: err=%v resp=%q", i, err, resp.GetError())
+		}
+		event := store.entries["/buckets/b/obj"].CommitTsNs
+		if event <= prev || resp.LogTsNs <= event {
+			t.Fatalf("txn %d: previous %d, event %d, log_ts_ns %d; want increasing", i, prev, event, resp.LogTsNs)
+		}
+		prev = resp.LogTsNs
+	}
+}
+
+// stepMetaLogClockBack leaves the wall clock d behind the filer's log history,
+// as after a backwards clock step: an issued claim ahead of now is a floor the
+// log's stamps must stay above.
+func stepMetaLogClockBack(f *filer.Filer, d time.Duration) int64 {
+	ahead := time.Now().Add(d).UnixNano()
+	f.LocalDeliveredThroughTsNs(ahead)
+	return ahead
+}
+
+// CreateEntry and UpdateEntry fence before their write: with the wall clock
+// behind the log, each fence is above the previous write's event on the key
+// and below its own.
+func TestCreateUpdateEntryLogTsNsAcrossClockStep(t *testing.T) {
+	fs, _ := newTxnTestServer(t, nil)
+	entry := func(mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileMode: 0644, Inode: 1}}
+	}
+
+	floor := stepMetaLogClockBack(fs.filer, time.Hour)
+	created, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/buckets/bkt", Entry: entry(1700000000)})
+	if err != nil || created.Error != "" {
+		t.Fatalf("CreateEntry: err=%v resp=%q", err, created.GetError())
+	}
+	createEv := created.MetadataEvent
+	if createEv == nil {
+		t.Fatal("CreateEntry logged no event")
+	}
+	if created.LogTsNs <= floor || created.LogTsNs >= createEv.TsNs {
+		t.Fatalf("CreateEntry log_ts_ns %d not between the log floor %d and its event %d", created.LogTsNs, floor, createEv.TsNs)
+	}
+
+	stepMetaLogClockBack(fs.filer, 2*time.Hour)
+	updated, err := fs.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/buckets/bkt", Entry: entry(1700000005)})
+	if err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	updateEv := updated.MetadataEvent
+	if updateEv == nil {
+		t.Fatal("UpdateEntry logged no event")
+	}
+	if updated.LogTsNs <= createEv.TsNs || updated.LogTsNs >= updateEv.TsNs {
+		t.Fatalf("UpdateEntry log_ts_ns %d not between the create's event %d and its own %d", updated.LogTsNs, createEv.TsNs, updateEv.TsNs)
+	}
+}
+
+// A lookup's fence covers every event the returned entry reflects, also with
+// the wall clock behind the log, for found and missing entries alike.
+func TestLookupFenceAcrossClockStep(t *testing.T) {
+	fs, _ := newTxnTestServer(t, nil)
+	stepMetaLogClockBack(fs.filer, time.Hour)
+	created, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+		Directory: "/buckets/bkt",
+		Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644, Inode: 1}},
+	})
+	if err != nil || created.Error != "" || created.MetadataEvent == nil {
+		t.Fatalf("CreateEntry: err=%v resp=%q event=%v", err, created.GetError(), created.GetMetadataEvent())
+	}
+	createTsNs := created.MetadataEvent.TsNs
+
+	found, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "obj"})
+	if err != nil {
+		t.Fatalf("LookupDirectoryEntry: %v", err)
+	}
+	if found.LogTsNs < createTsNs {
+		t.Fatalf("lookup fence %d below the create event %d its entry reflects", found.LogTsNs, createTsNs)
+	}
+
+	missing, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "gone"})
+	if err != filer_pb.ErrNotFound {
+		t.Fatalf("missing lookup: %v", err)
+	}
+	if missing.LogTsNs < createTsNs {
+		t.Fatalf("missing lookup fence %d below the latest event %d", missing.LogTsNs, createTsNs)
+	}
+
+	batch, err := fs.LookupDirectoryEntries(context.Background(), &filer_pb.LookupDirectoryEntriesRequest{
+		Requests: []*filer_pb.LookupDirectoryEntryRequest{{Directory: "/buckets/bkt", Name: "obj"}},
+	})
+	if err != nil || len(batch.Results) != 1 || !batch.Results[0].Found {
+		t.Fatalf("LookupDirectoryEntries: err=%v resp=%v", err, batch)
+	}
+	if batch.Results[0].LogTsNs < createTsNs {
+		t.Fatalf("batch lookup fence %d below the create event %d its entry reflects", batch.Results[0].LogTsNs, createTsNs)
 	}
 }

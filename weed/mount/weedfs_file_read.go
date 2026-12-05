@@ -3,9 +3,11 @@ package mount
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
+	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -47,21 +49,41 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Read", fh.fh, util.SharedLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
-	// Create a context that will be cancelled when the cancel channel receives a signal
-	ctx, cancelFunc := context.WithCancel(context.Background())
-	defer cancelFunc() // Ensure cleanup
-
-	go func() {
-		select {
-		case <-cancel:
-			cancelFunc()
-		case <-ctx.Done():
-		}
-	}()
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
 
 	offset := int64(in.Offset)
 	totalRead, err := readDataByFileHandleWithContext(ctx, buff, fh, offset)
+	// A failed read of buffered dirty data is not retried after a refresh: the
+	// filer entry has no say over bytes that are only in the swap file.
+	if err != nil && err != errNativeSSERead && err != errSSES3Permission && !errors.Is(err, page_writer.ErrDirtyDataUnreadable) && ctx.Err() == nil {
+		// The chunk views a read resolves can name data a concurrent overwrite
+		// already replaced: the filer queues replaced file ids for deletion at
+		// commit while this handle only learns the new list when the metadata
+		// event lands. Refreshing the entry installs the chunks that exist;
+		// it takes the exclusive handle lock, so drop the shared one first.
+		fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		retry := fh.refreshEntryForRead(ctx)
+		fhActiveLock = fh.wfs.fhLockTable.AcquireLock("Read", fh.fh, util.SharedLock)
+		if retry && ctx.Err() == nil {
+			totalRead, err = readDataByFileHandleWithContext(ctx, buff, fh, offset)
+		}
+	}
 	if err != nil {
+		if err == errNativeSSERead {
+			return nil, fuse.ENOTSUP
+		}
+		if err == errSSES3Permission {
+			return nil, fuse.EACCES
+		}
+		// The kernel's FUSE contract answers an interrupted request with EINTR
+		// on the original request, never EIO. Interrupts come from any signal
+		// the reader handles, Go's preemption SIGURG included, so they are
+		// routine and not worth a warning.
+		if ctx.Err() != nil {
+			glog.V(3).Infof("file handle read %s %d: interrupted: %v", fh.FullPath(), totalRead, err)
+			return nil, fuse.EINTR
+		}
 		glog.Warningf("file handle read %s %d: %v", fh.FullPath(), totalRead, err)
 		return nil, fuse.EIO
 	}
@@ -94,7 +116,12 @@ func readDataByFileHandle(buff []byte, fhIn *FileHandle, offset int64) (int64, e
 
 	n, tsNs, err := fhIn.readFromChunks(buff, offset)
 	if err == nil || err == io.EOF {
-		maxStop := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		maxStop, dirtyErr := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		if dirtyErr != nil {
+			// Buffered bytes of this range cannot be read back: the read
+			// must fail rather than return the stored chunks or zeros.
+			return 0, dirtyErr
+		}
 		n = max(maxStop-offset, n)
 	}
 	if err == io.EOF {
@@ -111,7 +138,12 @@ func readDataByFileHandleWithContext(ctx context.Context, buff []byte, fhIn *Fil
 
 	n, tsNs, err := fhIn.readFromChunksWithContext(ctx, buff, offset)
 	if err == nil || err == io.EOF {
-		maxStop := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		maxStop, dirtyErr := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		if dirtyErr != nil {
+			// Buffered bytes of this range cannot be read back: the read
+			// must fail rather than return the stored chunks or zeros.
+			return 0, dirtyErr
+		}
 		n = max(maxStop-offset, n)
 	}
 	if err == io.EOF {

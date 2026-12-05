@@ -12,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"google.golang.org/protobuf/proto"
 )
 
 type DiskIOProbeConfig struct {
@@ -91,7 +92,7 @@ type diskState struct {
 	statFailureCount int
 	statSuccessCount int
 	lastStatErr      error
-	lastGoodStatus   volume_server_pb.DiskStatus
+	lastGoodStatus   *volume_server_pb.DiskStatus
 	hasLastGood      bool
 
 	samples []ioSample
@@ -119,6 +120,17 @@ func NewDiskStatus(path string) (disk *volume_server_pb.DiskStatus) {
 		glog.V(0).Infof("disk status: %v", disk)
 	}
 	return
+}
+
+// DiskUsage reads the size and free space of the disk holding path. Unlike
+// NewDiskStatus it returns the statfs error and logs nothing, for callers
+// that read it often. All is 0 where the platform cannot tell.
+func DiskUsage(path string) (*volume_server_pb.DiskStatus, error) {
+	disk := &volume_server_pb.DiskStatus{Dir: path}
+	if err := fillInDiskStatus(disk); err != nil {
+		return nil, err
+	}
+	return disk, nil
 }
 
 func NewDiskStatusOnStart(path string, config DiskIOProbeConfig) (disk *volume_server_pb.DiskStatus) {
@@ -497,7 +509,7 @@ func (s *diskState) updateErrorLocked(disk *volume_server_pb.DiskStatus, config 
 }
 
 func (s *diskState) rememberGoodStatusLocked(disk *volume_server_pb.DiskStatus) {
-	s.lastGoodStatus = *disk
+	s.lastGoodStatus = proto.Clone(disk).(*volume_server_pb.DiskStatus)
 	s.hasLastGood = true
 }
 
@@ -508,7 +520,8 @@ func (s *diskState) applyLastGoodStatusLocked(disk *volume_server_pb.DiskStatus)
 
 	dir := disk.Dir
 	errorMessage := disk.Error
-	*disk = s.lastGoodStatus
+	proto.Reset(disk)
+	proto.Merge(disk, s.lastGoodStatus)
 	disk.Dir = dir
 	disk.Error = errorMessage
 }

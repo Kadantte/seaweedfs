@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -139,16 +140,26 @@ func TestReadWithVolumeServerDown(t *testing.T) {
 
 	const fileSize = 8 << 20
 	payloads := make(map[string][]byte)
-	for i := 0; i < 3; i++ {
-		name := fmt.Sprintf("readfile-%d", i)
-		data := make([]byte, fileSize)
-		_, err := rand.Read(data)
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(filepath.Join(c.MountDir(0), name), data, 0644))
-		payloads[name] = data
+	var names []string
+	// Placement decides which two of the three servers hold each volume, and
+	// early writes can all land on the volumes one server lacks, so write
+	// more files until every server backs one of them.
+	for len(names) < 12 {
+		for i := 0; i < 3; i++ {
+			name := fmt.Sprintf("readfile-%d", len(names))
+			data := make([]byte, fileSize)
+			_, err := rand.Read(data)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(c.MountDir(0), name), data, 0644))
+			payloads[name] = data
+			names = append(names, name)
+		}
+		// Let the filer commit the last chunks before anything is torn down.
+		time.Sleep(2 * time.Second)
+		if c.everyVolumeServerBacksOneOf(t, names) {
+			break
+		}
 	}
-	// Let the filer commit the last chunks before anything is torn down.
-	time.Sleep(2 * time.Second)
 
 	t.Logf("topology before chaos:\n%s", c.MasterGet("/dir/status?pretty=y"))
 
@@ -160,8 +171,10 @@ func TestReadWithVolumeServerDown(t *testing.T) {
 		// earlier iteration has read, whose chunks the reader has not cached.
 		name := ""
 		for _, allowRead := range []bool{false, true} {
-			for i := 0; i < 3 && name == ""; i++ {
-				candidate := fmt.Sprintf("readfile-%d", i)
+			for _, candidate := range names {
+				if name != "" {
+					break
+				}
 				if alreadyRead[candidate] && !allowRead {
 					continue
 				}
@@ -215,10 +228,12 @@ func TestReadAfterCachedLocationDies(t *testing.T) {
 	c := startFailoverCluster(t, 3, 2)
 
 	// Small files so each is a single chunk on a single volume, which keeps the
-	// mapping from file to server unambiguous.
+	// mapping from file to server unambiguous. The master grows six 001 volumes
+	// at a time, so seven files put two of them on one volume however the
+	// writes are spread.
 	const fileSize = 256 << 10
 	payloads := make(map[string][]byte)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 7; i++ {
 		name := fmt.Sprintf("smallfile-%d", i)
 		data := make([]byte, fileSize)
 		_, err := rand.Read(data)
@@ -394,13 +409,91 @@ func runChaosAppend(t *testing.T, c *failoverCluster, name string, chaos func())
 	// own mount and the filer make of the same file, which says whether the
 	// data was lost on the way in or is only invisible from this side.
 	d := firstDiff(want, got)
-	fromWriter, _ := os.ReadFile(writePath)
+	fromWriter, writerReadErr := os.ReadFile(writePath)
 	viaFiler, filerErr := c.FilerGet("/" + name)
 	require.Failf(t, "final content mismatch",
-		"%s: first difference at offset %d (want %d bytes, got %d)\nwant %q\ngot  %q\nmount0 matches=%v filer matches=%v (err %v)\n%s",
+		"%s: first difference at offset %d (want %d bytes, got %d)\nwant %q\ngot  %q\nmount0 matches=%v (writer read err %v) filer matches=%v (err %v)\n%s\n%s\n%s",
 		name, d, len(want), len(got), window(want, d), window(got, d),
-		string(fromWriter) == want, string(viaFiler) == want, filerErr,
-		c.tailLog("mount0"))
+		string(fromWriter) == want, writerReadErr, string(viaFiler) == want, filerErr,
+		c.tailLog("mount0"),
+		dumpChunkList(c, "/"+name, d),
+		dumpHexAround(fromWriter, d, "writer mount"),
+	)
+}
+
+// dumpChunkList returns a human-readable summary of the filer's chunk list
+// for path, annotated with the volume id and the master's current holders
+// for each. When diffAt >= 0, the chunk covering that logical offset is
+// flagged so a corruption can be tied to a specific chunk and volume server.
+func dumpChunkList(c *failoverCluster, path string, diffAt int) string {
+	chunks, err := c.FileChunkList(path)
+	if err != nil {
+		return fmt.Sprintf("chunk list for %s: %v", path, err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "chunk list for %s (%d chunks):", path, len(chunks))
+	for i, ch := range chunks {
+		holders, holdersErr := c.VolumeHolders(ch.VolumeId)
+		holdersStr := "unknown"
+		if holdersErr != nil {
+			holdersStr = fmt.Sprintf("lookup failed: %v", holdersErr)
+		} else if len(holders) > 0 {
+			holdersStr = strings.Join(holders, ",")
+		}
+		marker := ""
+		if diffAt >= 0 && int64(diffAt) >= ch.Offset && int64(diffAt) < ch.Offset+int64(ch.Size) {
+			marker = "  <-- covers diff"
+		}
+		fmt.Fprintf(&b, "\n  [%d] fid=%s offset=%d size=%d vid=%d holders=[%s]%s",
+			i, ch.FileId, ch.Offset, ch.Size, ch.VolumeId, holdersStr, marker)
+	}
+	return b.String()
+}
+
+// dumpHexAround returns a hex+ASCII dump of a 32-byte window around off in
+// label's copy of the file, so the exact zero-filled region is visible in
+// the failure message instead of only a quoted string window.
+func dumpHexAround(data []byte, off int, label string) string {
+	if off < 0 {
+		return fmt.Sprintf("%s hex dump: no divergence offset", label)
+	}
+	start := max(0, off-16)
+	end := min(len(data), off+16)
+	if start >= end {
+		return fmt.Sprintf("%s hex dump: offset %d out of range (len %d)", label, off, len(data))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s hex dump around offset %d:", label, off)
+	for i := start; i < end; i += 16 {
+		lineEnd := min(i+16, end)
+		hexPart := hexDump(data[i:lineEnd])
+		asciiPart := asciiDump(data[i:lineEnd])
+		fmt.Fprintf(&b, "\n  %06x  %-48s  %s", i, hexPart, asciiPart)
+	}
+	return b.String()
+}
+
+func hexDump(b []byte) string {
+	var sb strings.Builder
+	for i, x := range b {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		fmt.Fprintf(&sb, "%02x", x)
+	}
+	return sb.String()
+}
+
+func asciiDump(b []byte) string {
+	var sb strings.Builder
+	for _, x := range b {
+		if x >= 0x20 && x < 0x7f {
+			sb.WriteByte(x)
+		} else {
+			sb.WriteByte('.')
+		}
+	}
+	return sb.String()
 }
 
 // firstDiff returns the offset of the first differing byte, or -1 when equal.

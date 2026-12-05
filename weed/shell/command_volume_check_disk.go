@@ -47,9 +47,11 @@ type volumeCheckDisk struct {
 	// but entirely absent on the target is pushed back. Default false: an
 	// absent needle is indistinguishable from a vacuumed delete, so the safe
 	// default never raises deleted data. Even when enabled, resurrection only
-	// happens into a replica whose compaction revision is 0: a never-vacuumed
-	// index still holds a tombstone for every delete it processed, so a needle
-	// absent there is provably a missing write.
+	// happens where absence proves a missing write. Into a replica whose
+	// compaction revision is 0: a never-vacuumed index still holds a tombstone
+	// for every delete it processed. Into a vacuumed replica that recorded the
+	// largest needle id its vacuums could have erased: only for needles with a
+	// larger id, whose tombstones no vacuum has touched.
 	resurrectMissingNeedles bool
 
 	ewg *ErrorWaitGroup
@@ -87,8 +89,9 @@ func (c *commandVolumeCheckDisk) Help() string {
 	  -syncDeleted: sync deletion records during repair
 	  -nonRepairThreshold: maximum fraction of missing keys allowed for repair (default 0.3)
 	  -resurrectMissingNeedles: copy needles absent on one replica back from the other, e.g. after replication failures.
-	    Only repairs replicas that were never vacuumed (compaction revision 0), where an absent needle is provably
-	    a missing write and not a vacuumed delete. Counts toward -nonRepairThreshold.
+	    Only repairs where an absent needle is provably a missing write and not a vacuumed delete: replicas that
+	    were never vacuumed (compaction revision 0), and on a vacuumed replica that recorded the largest needle id
+	    its vacuums could have erased, the needles with a larger id. Counts toward -nonRepairThreshold.
 
 `
 }
@@ -110,9 +113,9 @@ func (c *commandVolumeCheckDisk) Do(args []string, commandEnv *CommandEnv, write
 	syncDeletions := fsckCommand.Bool("syncDeleted", false, "sync of deletions the fix")
 	maxParallelization := fsckCommand.Int("maxParallelization", DefaultMaxParallelization, "run up to X tasks in parallel, whenever possible")
 	nonRepairThreshold := fsckCommand.Float64("nonRepairThreshold", 0.3, "repair when missing keys is not more than this limit")
-	resurrectMissingNeedles := fsckCommand.Bool("resurrectMissingNeedles", false, "copy needles absent on one replica back from the other, only into never-vacuumed replicas (compaction revision 0)")
+	resurrectMissingNeedles := fsckCommand.Bool("resurrectMissingNeedles", false, "copy needles absent on one replica back from the other, where they are provably missing writes: into never-vacuumed replicas, and needles newer than a replica's recorded vacuums")
 	if err = fsckCommand.Parse(args); err != nil {
-		return nil
+		return err
 	}
 
 	handleDeprecatedForceFlag(writer, fsckCommand, applyChangesAlias, applyChanges)
@@ -345,15 +348,20 @@ func (vcd *volumeCheckDisk) writeVerbose(format string, a ...any) {
 	}
 }
 
-// compactionRevision reads the live compaction revision of a volume replica.
-// Zero means the volume has never been vacuumed.
-func (vcd *volumeCheckDisk) compactionRevision(replica *VolumeReplica) (revision uint32, err error) {
+// vacuumRecord reads what a volume replica's vacuums could have erased: its
+// live compaction revision, zero when it was never vacuumed, and the largest
+// needle id it held at its last vacuum, zero unless that was recorded through
+// every vacuum up to the live revision.
+func (vcd *volumeCheckDisk) vacuumRecord(replica *VolumeReplica) (revision uint32, vacuumedMaxKey uint64, err error) {
 	err = operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(replica.location.dataNode), vcd.grpcDialOption(), func(client volume_server_pb.VolumeServerClient) error {
 		resp, reqErr := client.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{
 			VolumeId: replica.info.Id,
 		})
 		if resp != nil {
 			revision = resp.CompactionRevision
+			if vi := resp.GetVolumeInfo(); revision > 0 && vi.GetVacuumedCompactionRevision() == revision {
+				vacuumedMaxKey = vi.GetVacuumedMaxFileKey()
+			}
 		}
 		return reqErr
 	})
@@ -377,34 +385,52 @@ func (vcd *volumeCheckDisk) getVolumeStatusFileCount(vid uint32, dn *master_pb.D
 }
 
 // eqVolumeFileCount compares the real-time file counts of two volume replicas
-// by making sequential gRPC calls to their volume servers.
-//
-// Returns:
-//   - bool: true if file counts match
-//   - bool: true if deleted file counts match
-//   - error: any error from volume server communication
-//
-// Error Handling: Errors from getVolumeStatusFileCount are wrapped with context
-// (volume ID and server) and propagated up. Uses fmt.Errorf with %w to maintain
-// error chain for errors.Is() and errors.As().
-func (vcd *volumeCheckDisk) eqVolumeFileCount(a, b *VolumeReplica) (bool, bool, error) {
+// by making sequential gRPC calls to their volume servers, and reports whether
+// they agree as countsDiffer judges them.
+func (vcd *volumeCheckDisk) eqVolumeFileCount(a, b *VolumeReplica) (bool, error) {
 	fileCountA, fileDeletedCountA, errA := vcd.getVolumeStatusFileCount(a.info.Id, a.location.dataNode)
 	if errA != nil {
-		return false, false, fmt.Errorf("getting volume %d status from %s: %w", a.info.Id, a.location.dataNode.Id, errA)
+		return false, fmt.Errorf("getting volume %d status from %s: %w", a.info.Id, a.location.dataNode.Id, errA)
 	}
 
 	fileCountB, fileDeletedCountB, errB := vcd.getVolumeStatusFileCount(b.info.Id, b.location.dataNode)
 	if errB != nil {
-		return false, false, fmt.Errorf("getting volume %d status from %s: %w", b.info.Id, b.location.dataNode.Id, errB)
+		return false, fmt.Errorf("getting volume %d status from %s: %w", b.info.Id, b.location.dataNode.Id, errB)
 	}
 
-	return fileCountA == fileCountB, fileDeletedCountA == fileDeletedCountB, nil
+	// VolumeStatus reports no compaction revision to pair with these counts.
+	return !vcd.countsDiffer(fileCountA, fileDeletedCountA, fileCountB, fileDeletedCountB, false), nil
+}
+
+// countsDiffer reports whether two replicas' needle counters suggest a needle
+// is missing on one side. FileCount counts every write and DeleteCount every
+// delete or overwrite until a vacuum drops them; with liveCountsSuffice, equal
+// live counts are taken as a vacuum-state difference.
+func (vcd *volumeCheckDisk) countsDiffer(fileCountA, deleteCountA, fileCountB, deleteCountB uint64, liveCountsSuffice bool) bool {
+	if liveCountsSuffice && int64(fileCountA)-int64(deleteCountA) == int64(fileCountB)-int64(deleteCountB) {
+		return false
+	}
+	return fileCountA != fileCountB || (vcd.syncDeletions && deleteCountA != deleteCountB)
+}
+
+// liveCountsSuffice reports whether equal live counts are enough to skip two
+// replicas at different compaction revisions. Equal live counts can also hide
+// a missed write plus a missed delete, so this holds only when no repair this
+// run could make depends on them: deletes are not synced and no needle is
+// resurrected. With -resurrectMissingNeedles a replica may take back a needle
+// it lacks, whether it was never vacuumed or recorded what its vacuums could
+// have erased, and only its index tells.
+func (vcd *volumeCheckDisk) liveCountsSuffice(a, b *VolumeReplica) bool {
+	if vcd.syncDeletions || a.info.CompactRevision == b.info.CompactRevision {
+		return false
+	}
+	return !vcd.resurrectMissingNeedles
 }
 
 // shouldSkipVolume determines whether two volume replicas should skip synchronization.
 //
 // Logic:
-//  1. If file counts and delete counts match (when syncDeletions enabled), skip sync
+//  1. If countsDiffer finds no missing needle, skip sync
 //  2. If counts differ AND both volumes were modified recently (>= pulseTimeAtSecond),
 //     they may still be actively receiving writes, so we return true to skip sync and
 //     avoid false positives
@@ -424,29 +450,21 @@ func (vcd *volumeCheckDisk) shouldSkipVolume(a, b *VolumeReplica) (bool, error) 
 	}
 
 	pulseTimeAtSecond := vcd.now.Add(-constants.VolumePulsePeriod * 2).Unix()
-	doSyncDeletedCount := false
-	if vcd.syncDeletions && a.info.DeleteCount != b.info.DeleteCount {
-		doSyncDeletedCount = true
-	}
-	if (a.info.FileCount != b.info.FileCount) || doSyncDeletedCount {
+	if vcd.countsDiffer(a.info.FileCount, a.info.DeleteCount, b.info.FileCount, b.info.DeleteCount, vcd.liveCountsSuffice(a, b)) {
 		// Do synchronization of volumes, if the modification time was before the last pulsation time
 		if a.info.ModifiedAtSecond < pulseTimeAtSecond || b.info.ModifiedAtSecond < pulseTimeAtSecond {
 			return false, nil
 		}
-		eqFileCount, eqDeletedFileCount, err := vcd.eqVolumeFileCount(a, b)
+		eqFileCount, err := vcd.eqVolumeFileCount(a, b)
 		if err != nil {
 			return false, fmt.Errorf("comparing volume %d file counts on %s and %s: %w",
 				a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
 		}
-		if eqFileCount {
-			if doSyncDeletedCount && !eqDeletedFileCount {
-				return false, nil
-			}
-			vcd.writeVerbose("skipping active volumes %d with the same file counts on %s and %s",
-				a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id)
-		} else {
+		if !eqFileCount {
 			return false, nil
 		}
+		vcd.writeVerbose("skipping active volumes %d with the same file counts on %s and %s",
+			a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id)
 	}
 	return true, nil
 }
@@ -508,19 +526,22 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 		return true, true, fmt.Errorf("readIndexDatabase %s volume %d: %w", target.location.dataNode.Id, target.info.Id, err)
 	}
 
-	// Resurrection is gated per direction on the receiving replica's compaction
-	// revision: only a never-vacuumed index (revision 0) proves an absent needle
-	// is a missing write rather than a vacuumed delete. The revision is read
-	// after the index snapshot above, so the proof covers the snapshot.
+	// Resurrection is gated per direction on what the receiving replica's
+	// vacuums could have erased: a never-vacuumed index (revision 0) proves
+	// every absent needle a missing write rather than a vacuumed delete, and a
+	// vacuumed one that recorded the largest id it held then proves the same
+	// of the needles with a larger id. Both are read after the index snapshot
+	// above, so the proof covers the snapshot.
 	resurrectIntoTarget, resurrectIntoSource := false, false
 	var targetRevision, sourceRevision uint32
+	var targetVacuumedMaxKey, sourceVacuumedMaxKey uint64
 	if vcd.resurrectMissingNeedles {
-		if targetRevision, err = vcd.compactionRevision(target); err != nil {
+		if targetRevision, targetVacuumedMaxKey, err = vcd.vacuumRecord(target); err != nil {
 			return true, true, fmt.Errorf("compactionRevision %s volume %d: %w", target.location.dataNode.Id, target.info.Id, err)
 		}
 		resurrectIntoTarget = targetRevision == 0
 		if bidi {
-			if sourceRevision, err = vcd.compactionRevision(source); err != nil {
+			if sourceRevision, sourceVacuumedMaxKey, err = vcd.vacuumRecord(source); err != nil {
 				return true, true, fmt.Errorf("compactionRevision %s volume %d: %w", source.location.dataNode.Id, source.info.Id, err)
 			}
 			resurrectIntoSource = sourceRevision == 0
@@ -529,7 +550,7 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 
 	// find and make up the differences
 	var errs []error
-	targetHasChanges, errTarget := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, resurrectIntoTarget, targetRevision)
+	targetHasChanges, errTarget := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, resurrectIntoTarget, targetRevision, targetVacuumedMaxKey)
 	if errTarget != nil {
 		errs = append(errs,
 			fmt.Errorf("doVolumeCheckDisk source:%s target:%s volume %d: %w",
@@ -538,7 +559,7 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 	sourceHasChanges = false
 	if bidi {
 		var errSource error
-		sourceHasChanges, errSource = vcd.doVolumeCheckDisk(targetDB, sourceDB, target, source, resurrectIntoSource, sourceRevision)
+		sourceHasChanges, errSource = vcd.doVolumeCheckDisk(targetDB, sourceDB, target, source, resurrectIntoSource, sourceRevision, sourceVacuumedMaxKey)
 		if errSource != nil {
 			errs = append(errs,
 				fmt.Errorf("doVolumeCheckDisk source:%s target:%s volume %d: %w",
@@ -549,10 +570,136 @@ func (vcd *volumeCheckDisk) checkBoth(source, target *VolumeReplica, bidi bool) 
 		return sourceHasChanges, targetHasChanges, errors.Join(errs...)
 	}
 
+	// When nothing was repaired — typically because resurrection is gated off
+	// since both replicas have been vacuumed (compaction revision > 0), which is
+	// the normal state of any production cluster — doVolumeCheckDisk only logged
+	// "cannot prove they are missing writes vs vacuumed deletes" and stopped.
+	// That dead-end leaves a diverged replica with no actionable path, so classify
+	// the divergence and print the exact repair. This is report-only: it changes
+	// no data and does not bypass the resurrection safety gate.
+	if !targetHasChanges && !sourceHasChanges {
+		// in a simulation the needles a pass would resurrect are not a
+		// divergence left for the operator
+		sourceOnly, targetOnly := vcd.liveDivergence(sourceDB, targetDB, sourceVacuumedMaxKey, targetVacuumedMaxKey)
+		if sourceOnly > 0 || targetOnly > 0 {
+			vcd.reportDivergenceVerdict(source, target, sourceOnly, targetOnly,
+				sourceRevision, targetRevision,
+				vcd.resurrectMissingNeedles && bidi, vcd.resurrectMissingNeedles, vcd.resurrectMissingNeedles)
+		}
+	}
+
 	return sourceHasChanges, targetHasChanges, nil
 }
 
-func (vcd *volumeCheckDisk) doVolumeCheckDisk(minuend, subtrahend *needle_map.MemDb, source, target *VolumeReplica, resurrectAbsent bool, targetRevision uint32) (hasChanges bool, err error) {
+// liveDivergence counts live (non-deleted) needles present on a's index but
+// entirely absent from b's, and the reverse. It is used to classify a diverged
+// replica pair: one-sided (the lagging replica holds no unique live data, so a
+// re-copy of the complete side converges it — subject to the deletion caveat
+// reportDivergenceVerdict states, since the absent needles may be valid
+// deletions on a vacuumed replica) versus two-sided (true split-brain — do
+// not auto-repair). Tombstones are excluded, so vacuum asymmetry (a compacted
+// replica that has dropped deleted entries) does not create a false
+// difference. Neither does a needle above the largest id the replica lacking
+// it recorded at its vacuums (aVacuumedMaxKey, bVacuumedMaxKey; zero for
+// none): that one is resurrected in place.
+func (vcd *volumeCheckDisk) liveDivergence(a, b *needle_map.MemDb, aVacuumedMaxKey, bVacuumedMaxKey uint64) (aOnly, bOnly int) {
+	a.DescendingVisit(func(v needle_map.NeedleValue) error {
+		if v.Size.IsDeleted() || (bVacuumedMaxKey > 0 && uint64(v.Key) > bVacuumedMaxKey) {
+			return nil
+		}
+		if _, found := b.Get(v.Key); !found {
+			aOnly++
+		}
+		return nil
+	})
+	b.DescendingVisit(func(v needle_map.NeedleValue) error {
+		if v.Size.IsDeleted() || (aVacuumedMaxKey > 0 && uint64(v.Key) > aVacuumedMaxKey) {
+			return nil
+		}
+		if _, found := a.Get(v.Key); !found {
+			bOnly++
+		}
+		return nil
+	})
+	return
+}
+
+// reportDivergenceVerdict prints the actionable outcome for a diverged replica
+// pair that check.disk could not repair in place. revSrc/revTgt are the
+// replicas' compaction revisions (0 = never vacuumed; >0 = at least one
+// vacuum dropped deleted entries from the index); srcRevKnown/tgtRevKnown
+// report whether each revision was actually read (target is read even in
+// unidirectional mode; source only under -bidirectional). resurrectFlag is
+// the command line's -resurrectMissingNeedles.
+//
+// The verdict is tombstone-aware: when the lagging replica has been vacuumed,
+// a needle that is live on the complete side but absent on the lagging side is
+// ambiguous — either a missing write, or a valid deletion whose tombstone the
+// lagging side's vacuum already dropped. A whole-volume re-copy converges the
+// divergence either way, but in the latter case it resurrects deleted data, so
+// the volume.copy command is only emitted when the lagging side is proven
+// never-vacuumed; otherwise the verdict points at a non-destructive
+// needle-level repair instead.
+func (vcd *volumeCheckDisk) reportDivergenceVerdict(source, target *VolumeReplica, sourceOnly, targetOnly int, revSrc, revTgt uint32, srcRevKnown, tgtRevKnown, resurrectFlag bool) {
+	// Raw string form, NOT String(): ServerAddress.String() drops the custom
+	// gRPC port suffix, and volume.copy's dialer accepts the host:port.grpcPort
+	// form (see checkDialable in weed/operation/volume_move).
+	srcAddr := string(pb.NewServerAddressFromDataNode(source.location.dataNode))
+	tgtAddr := string(pb.NewServerAddressFromDataNode(target.location.dataNode))
+	vid := source.info.Id
+	switch {
+	case sourceOnly > 0 && targetOnly == 0:
+		// target is lagging: it holds no unique live data.
+		safe := deletionCaveat(resurrectFlag, tgtRevKnown, revTgt == 0)
+		if safe {
+			vcd.write("volume %d: ONE-SIDED divergence — %s is missing %d live needle(s) that exist on %s; %s holds no unique live data. Safe repair (whole-volume re-copy, complete -> lagging; verify-before-destroy is enforced): volume.copy -source %s -target %s -volumeId %d",
+				vid, tgtAddr, sourceOnly, srcAddr, tgtAddr, srcAddr, tgtAddr, vid)
+		} else {
+			vcd.write("volume %d: ONE-SIDED divergence — %s is missing %d live needle(s) that exist on %s; %s holds no unique live data. Do NOT re-copy the whole volume: the absent needles may be valid deletions already vacuumed away on the lagging side, which a re-copy would resurrect. Restore only the confirmed-missing needles (volume.fsck -collection <c> -volumeId %d -findMissingChunksInFiler, then needle-level repair), or re-copy only after accepting that risk.",
+				vid, tgtAddr, sourceOnly, srcAddr, tgtAddr, vid)
+		}
+	case targetOnly > 0 && sourceOnly == 0:
+		// source is lagging: it holds no unique live data.
+		safe := deletionCaveat(resurrectFlag, srcRevKnown, revSrc == 0)
+		if safe {
+			vcd.write("volume %d: ONE-SIDED divergence — %s is missing %d live needle(s) that exist on %s; %s holds no unique live data. Safe repair (whole-volume re-copy, complete -> lagging; verify-before-destroy is enforced): volume.copy -source %s -target %s -volumeId %d",
+				vid, srcAddr, targetOnly, tgtAddr, srcAddr, tgtAddr, srcAddr, vid)
+		} else {
+			vcd.write("volume %d: ONE-SIDED divergence — %s is missing %d live needle(s) that exist on %s; %s holds no unique live data. Do NOT re-copy the whole volume: the absent needles may be valid deletions already vacuumed away on the lagging side, which a re-copy would resurrect. Restore only the confirmed-missing needles (volume.fsck -collection <c> -volumeId %d -findMissingChunksInFiler, then needle-level repair), or re-copy only after accepting that risk.",
+				vid, srcAddr, targetOnly, tgtAddr, srcAddr, vid)
+		}
+	case sourceOnly > 0 && targetOnly > 0:
+		if resurrectFlag && srcRevKnown && tgtRevKnown && revSrc == 0 && revTgt == 0 {
+			// Both replicas proven never-vacuumed: the mutually missing
+			// needles are provably missing writes on both sides (the same
+			// proof the resurrection gate uses), not split-brain. The two
+			// doVolumeCheckDisk passes above already queued them for
+			// in-place resurrection but this was a simulation run, so
+			// nothing was applied.
+			vcd.write("volume %d: TWO-SIDED divergence, both replicas never vacuumed — %s is missing %d live needle(s) that exist on %s AND %s is missing %d that exist on %s. These are mutually missed writes, not split-brain: re-run this command with -apply to resurrect them in place (both directions).",
+				vid, tgtAddr, sourceOnly, srcAddr, srcAddr, targetOnly, tgtAddr)
+		} else {
+			vcd.write("volume %d: TWO-SIDED (split-brain) divergence — %s has %d unique live needle(s) AND %s has %d. Do NOT auto-repair: each side may hold data the other lacks. Confirm orphans with volume.fsck -collection <c> -volumeId %d -findMissingChunksInFiler before re-copying the complete replica, or restore the missing needles manually.",
+				vid, srcAddr, sourceOnly, tgtAddr, targetOnly, vid)
+		}
+	}
+}
+
+// deletionCaveat reports whether a one-sided divergence's complete -> lagging
+// re-copy is safe: the lagging side is proven never-vacuumed (compaction
+// revision 0) and that proof was actually taken under the
+// -resurrectMissingNeedles flag, so its absent live needles are missing
+// writes by the same proof the resurrection gate uses — not vacuumed
+// deletions.
+func deletionCaveat(resurrectFlag, laggingRevKnown, laggingNeverVacuumed bool) bool {
+	return resurrectFlag && laggingRevKnown && laggingNeverVacuumed
+}
+
+// targetVacuumedMaxKey is the largest needle id the target held at its last
+// vacuum, when it recorded that through every vacuum (zero otherwise, and
+// when -resurrectMissingNeedles is off): a needle with a larger id that the
+// target lacks is resurrected like one absent on a never-vacuumed target.
+func (vcd *volumeCheckDisk) doVolumeCheckDisk(minuend, subtrahend *needle_map.MemDb, source, target *VolumeReplica, resurrectAbsent bool, targetRevision uint32, targetVacuumedMaxKey uint64) (hasChanges bool, err error) {
 
 	// find missing keys
 	// hash join, can be more efficient
@@ -576,9 +723,12 @@ func (vcd *volumeCheckDisk) doVolumeCheckDisk(minuend, subtrahend *needle_map.Me
 			// positive proof the absence is a missing write (rather than a
 			// vacuumed delete), the safe default is to NOT resurrect: a real
 			// missing write may go unrepaired, but we never raise back data
-			// the operator deleted. resurrectAbsent carries that proof: the
-			// caller sets it only when the target was never vacuumed.
-			if !resurrectAbsent {
+			// the operator deleted. resurrectAbsent carries that proof for
+			// every needle: the caller sets it only when the target was never
+			// vacuumed. targetVacuumedMaxKey carries it for the needles with a
+			// larger id: the target's vacuums erased nothing above it, so had
+			// such a needle been deleted there its tombstone would be here.
+			if !resurrectAbsent && (targetVacuumedMaxKey == 0 || uint64(minuendValue.Key) <= targetVacuumedMaxKey) {
 				skippedAbsentNeedles++
 				return nil
 			}
@@ -592,7 +742,10 @@ func (vcd *volumeCheckDisk) doVolumeCheckDisk(minuend, subtrahend *needle_map.Me
 	})
 
 	if skippedAbsentNeedles > 0 {
-		if vcd.resurrectMissingNeedles {
+		if vcd.resurrectMissingNeedles && targetVacuumedMaxKey > 0 {
+			vcd.write("volume %d %s: not resurrecting %d needle(s) absent on %s (compaction revision %d: a vacuum may have erased deleted needles there up to id %d)",
+				source.info.Id, source.location.dataNode.Id, skippedAbsentNeedles, target.location.dataNode.Id, targetRevision, targetVacuumedMaxKey)
+		} else if vcd.resurrectMissingNeedles {
 			vcd.write("volume %d %s: not resurrecting %d needle(s) absent on %s (compaction revision %d: a vacuum may have erased deleted needles there)",
 				source.info.Id, source.location.dataNode.Id, skippedAbsentNeedles, target.location.dataNode.Id, targetRevision)
 		} else {
@@ -641,8 +794,9 @@ func (vcd *volumeCheckDisk) doVolumeCheckDisk(minuend, subtrahend *needle_map.Me
 			vcd.writeVerbose("delete %s %s => %s", needleValue.Key.FileId(source.info.Id), source.location.dataNode.Id, target.location.dataNode.Id)
 		}
 		deleteResults := operation.DeleteFileIdsAtOneVolumeServer(
+			context.Background(),
 			pb.NewServerAddressFromDataNode(target.location.dataNode),
-			vcd.grpcDialOption(), fidList, false)
+			vcd.grpcDialOption(), fidList, false, false)
 
 		// Check for errors in results
 		for _, deleteResult := range deleteResults {

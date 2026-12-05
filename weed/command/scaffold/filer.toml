@@ -16,6 +16,19 @@ recursive_delete = false
 # for S3: how long to wait before deleting an empty folder.
 # increase this if using tools like Spark that create temporary directories.
 #s3.empty_folder_cleanup_delay = "2m"
+# where the filer's internal system metadata log chunks are stored.
+# By default the log has its own collection, so purging old log days frees
+# whole volumes. Set it to "" to keep the log in the filer's -collection.
+# Avoid a name a bucket maps to: deleting that bucket drops the collection.
+# Keep the target stable: log chunks written under an older value are not
+# moved, and old log entries keep referencing that collection's volumes.
+#metaLog.collection = "_meta"
+#metaLog.replication = ""
+# volumes added each time the metadata log collection needs to grow.
+# Keep this many free volume slots for it beside the master's volume_growth
+# count; 0 uses the master's count. When the collection cannot grow, log
+# chunks go to the filer's -collection until it can.
+#metaLog.volumeGrowthCount = 2
 
 ####################################################
 # The following are filer store options
@@ -26,12 +39,22 @@ recursive_delete = false
 # faster than previous leveldb, recommended.
 enabled = true
 dir = "./filerldb2"                    # directory to store level db files
+# optional tuning, applied to each of the 8 partitioned stores
+# block_cache_size_mb = 32             # sorted-table read cache
+# write_buffer_size_mb = 16            # memtable size before flushing to disk
+# block_size_kb = 4                    # uncompressed block ('page') size inside table files
+# compaction_table_size_mb = 2         # target size of generated table files
 
 [leveldb3]
 # similar to leveldb2.
 # each bucket has its own meta store.
 enabled = false
 dir = "./filerldb3"                    # directory to store level db files
+# optional tuning, applied to the default store and each bucket store
+# block_cache_size_mb = 32             # sorted-table read cache
+# write_buffer_size_mb = 16            # memtable size before flushing to disk
+# block_size_kb = 4                    # uncompressed block ('page') size inside table files
+# compaction_table_size_mb = 2         # target size of generated table files
 
 [rocksdb]
 # local on disk, similar to leveldb
@@ -68,7 +91,7 @@ port = 3306
 username = "root"
 password = ""
 database = ""              # create or use an existing database
-connection_max_idle = 10
+connection_max_idle = 50
 connection_max_open = 50
 connection_max_lifetime_seconds = 300
 interpolateParams = false
@@ -97,7 +120,7 @@ port = 3306
 username = "root"
 password = ""
 database = ""              # create or use an existing database
-connection_max_idle = 10
+connection_max_idle = 50
 connection_max_open = 50
 connection_max_lifetime_seconds = 300
 interpolateParams = false
@@ -106,13 +129,9 @@ enableUpsert = true
 upsertQuery = """INSERT INTO `%s` (`dirhash`,`name`,`directory`,`meta`) VALUES (?,?,?,?) AS `new` ON DUPLICATE KEY UPDATE `meta` = `new`.`meta`"""
 
 [postgres] # or cockroachdb, YugabyteDB
-# CREATE TABLE IF NOT EXISTS filemeta (
-#   dirhash     BIGINT,
-#   name        VARCHAR(65535),
-#   directory   VARCHAR(65535),
-#   meta        bytea,
-#   PRIMARY KEY (dirhash, name)
-# );
+# createTable = true          # auto-create filemeta with the default schema
+# createTable = false         # skip table creation (default; for restricted DB roles)
+# createTable = """CREATE TABLE IF NOT EXISTS "%s" (...)"""  # custom template
 enabled = false
 hostname = "localhost"
 port = 5432
@@ -127,7 +146,7 @@ sslmode = "disable"
 # sslkey = "/path/to/client.key"      # client private key file
 # sslrootcert = "/path/to/ca.crt"     # CA certificate file
 # sslcrl = "/path/to/client.crl"      # Certificate Revocation List (CRL) (optional)
-connection_max_idle = 10
+connection_max_idle = 50
 connection_max_open = 50
 connection_max_lifetime_seconds = 300
 # Set to true when using PgBouncer connection pooler
@@ -166,7 +185,7 @@ sslmode = "disable"
 # sslkey = "/path/to/client.key"      # client private key file
 # sslrootcert = "/path/to/ca.crt"     # CA certificate file
 # sslcrl = "/path/to/client.crl"      # Certificate Revocation List (CRL) (optional)
-connection_max_idle = 10
+connection_max_idle = 50
 connection_max_open = 50
 connection_max_lifetime_seconds = 300
 # Set to true when using PgBouncer connection pooler
@@ -179,6 +198,40 @@ upsertQuery = """
     ON CONFLICT (dirhash, name) DO UPDATE SET
       directory=EXCLUDED.directory,
       meta=EXCLUDED.meta
+"""
+
+[postgres_flat]
+# Rows are keyed by their full path, which inside a bucket's table is the
+# object key. Give it a database or schema apart from the postgres and
+# postgres2 stores. The path index caps a path at about 2700 bytes.
+enabled = false
+createTable = """
+  CREATE TABLE IF NOT EXISTS "%s" (
+    path      TEXT COLLATE "C" PRIMARY KEY,
+    directory TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    meta      bytea
+  );
+"""
+hostname = "localhost"
+port = 5432
+username = "postgres"
+password = ""
+database = "postgres"          # create or use an existing database
+schema = ""
+sslmode = "disable"
+# sslcert = "/path/to/client.crt"
+# sslkey = "/path/to/client.key"
+# sslrootcert = "/path/to/ca.crt"
+# sslcrl = "/path/to/client.crl"
+connection_max_idle = 50
+connection_max_lifetime_seconds = 300
+pgbouncer_compatible = false
+enableUpsert = true
+upsertQuery = """
+  INSERT INTO "%[1]s" (path, directory, name, meta)
+    VALUES($1, $2, $3, $4)
+    ON CONFLICT (path) DO UPDATE SET meta=EXCLUDED.meta
 """
 
 [cassandra2]
@@ -352,7 +405,16 @@ servers = "localhost:2379"
 username = ""
 password = ""
 key_prefix = "seaweedfs."
+# how long connecting to etcd may take
 timeout = "3s"
+# how long an etcd lookup or delete may take, unless the filer already set a deadline for it;
+# "0s" sets none. Writes have no such deadline, since a timed-out write may still be saved,
+# and neither have directory listings, which take longer the bigger the directory.
+request_timeout = "3s"
+# drop the connection to an etcd member that leaves sent data unacknowledged (Linux only),
+# or a keepalive ping unanswered, for this long, so requests go to the other members.
+# The ping goes out after 10s without traffic from the member. "0s" turns keepalive off.
+keepalive_timeout = "3s"
 # Set the CA certificate path
 tls_ca_file=""
 # Set the client certificate path

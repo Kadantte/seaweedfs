@@ -18,6 +18,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::storage::volume_open::open_volume_file;
+
 /// Descriptors the pool keeps open. Matches Go's `maxPooledIndexFiles`.
 pub const MAX_POOLED_INDEX_FILES: usize = 1024;
 
@@ -68,7 +70,10 @@ impl IndexFilePool {
 
         // Opened outside the lock: a cold open blocks on disk, and holding a
         // process-wide mutex across it would serialize every volume's lookups.
-        let file = Arc::new(OpenOptions::new().read(true).write(writable).open(path)?);
+        let file = Arc::new(open_volume_file(
+            OpenOptions::new().read(true).write(writable),
+            path,
+        )?);
         Ok(self.insert(key, file))
     }
 
@@ -199,6 +204,18 @@ mod tests {
         {
             use std::os::unix::fs::FileExt;
             borrowed.read_exact_at(&mut buf, 0).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut filled = 0;
+            let mut at = 0;
+            while filled < buf.len() {
+                let n = borrowed.seek_read(&mut buf[filled..], at).unwrap();
+                assert!(n != 0, "unexpected EOF in seek_read");
+                filled += n;
+                at += n as u64;
+            }
         }
         assert_eq!(&buf, b"first");
     }

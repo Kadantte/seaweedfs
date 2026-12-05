@@ -3,9 +3,11 @@ package s3err
 import (
 	"bytes"
 	"encoding/xml"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go/private/protocol/xml/xmlutil"
 	"github.com/gorilla/mux"
@@ -18,6 +20,8 @@ type mimeType string
 const (
 	mimeNone mimeType = ""
 	MimeXML  mimeType = "application/xml"
+
+	errorResponseBodyDrainTimeout = 30 * time.Second
 )
 
 func WriteAwsXMLResponse(w http.ResponseWriter, r *http.Request, statusCode int, result interface{}) {
@@ -49,6 +53,25 @@ func WriteErrorResponse(w http.ResponseWriter, r *http.Request, errorCode ErrorC
 // request was rejected (e.g. which POST policy condition failed) instead
 // of the generic APIError Description.
 func WriteErrorResponseWithMessage(w http.ResponseWriter, r *http.Request, errorCode ErrorCode, message string) {
+	r, _ = request_id.Ensure(r)
+	apiError := GetAPIError(errorCode)
+	errorResponse := ErrorResponseFor(r, errorCode)
+	if message != "" {
+		errorResponse.Message = message
+	}
+	drainRequestBody(w, r)
+	if apiError.Code == "SlowDown" {
+		// Tell the client how long to back off, so an SDK that honours it
+		// waits instead of retrying straight into the overload.
+		w.Header().Set("Retry-After", "1")
+	}
+	WriteXMLResponse(w, r, apiError.HTTPStatusCode, errorResponse)
+	PostLog(r, apiError.HTTPStatusCode, errorCode)
+}
+
+// ErrorResponseFor builds the <Error> document WriteErrorResponse sends for
+// errorCode, for a caller that has to write it into a response already begun.
+func ErrorResponseFor(r *http.Request, errorCode ErrorCode) RESTErrorResponse {
 	r, reqID := request_id.Ensure(r)
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
@@ -56,14 +79,28 @@ func WriteErrorResponseWithMessage(w http.ResponseWriter, r *http.Request, error
 	if strings.HasPrefix(object, "/") {
 		object = object[1:]
 	}
+	return getRESTErrorResponse(GetAPIError(errorCode), r.URL.Path, bucket, object, reqID)
+}
 
-	apiError := GetAPIError(errorCode)
-	errorResponse := getRESTErrorResponse(apiError, r.URL.Path, bucket, object, reqID)
-	if message != "" {
-		errorResponse.Message = message
+// StartStreamingResponse sends the status line and the headers every response
+// carries, without a Content-Length, for a body the caller writes in pieces.
+func StartStreamingResponse(w http.ResponseWriter, r *http.Request, statusCode int, mType mimeType) {
+	setCommonHeaders(w, r)
+	if mType != mimeNone {
+		w.Header().Set("Content-Type", string(mType))
 	}
-	WriteXMLResponse(w, r, apiError.HTTPStatusCode, errorResponse)
-	PostLog(r, apiError.HTTPStatusCode, errorCode)
+	w.WriteHeader(statusCode)
+}
+
+func drainRequestBody(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return
+	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(errorResponseBodyDrainTimeout)); err == nil {
+		defer rc.SetReadDeadline(time.Time{})
+	}
+	_, _ = io.Copy(io.Discard, r.Body)
 }
 
 func getRESTErrorResponse(err APIError, resource string, bucket, object, requestID string) RESTErrorResponse {
@@ -79,8 +116,13 @@ func getRESTErrorResponse(err APIError, resource string, bucket, object, request
 
 // Encodes the response headers into XML format.
 func EncodeXMLResponse(response interface{}) []byte {
+	return append([]byte(xml.Header), EncodeXMLBody(response)...)
+}
+
+// EncodeXMLBody encodes response without the XML declaration, for a body
+// whose declaration was already sent.
+func EncodeXMLBody(response interface{}) []byte {
 	var bytesBuffer bytes.Buffer
-	bytesBuffer.WriteString(xml.Header)
 	e := xml.NewEncoder(&bytesBuffer)
 	e.Encode(response)
 	return bytesBuffer.Bytes()
@@ -121,16 +163,30 @@ func setCommonHeaders(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// bodyAllowedForStatus is a copy of http.bodyAllowedForStatus non-exported function.
+func bodyAllowedForStatus(status int) bool {
+	switch {
+	case status >= 100 && status <= 199:
+		return false
+	case status == http.StatusNoContent:
+		return false
+	case status == http.StatusNotModified:
+		return false
+	}
+	return true
+}
+
 func WriteResponse(w http.ResponseWriter, r *http.Request, statusCode int, response []byte, mType mimeType) {
 	setCommonHeaders(w, r)
-	if response != nil {
+	canHaveBody := bodyAllowedForStatus(statusCode)
+	if response != nil && canHaveBody {
 		w.Header().Set("Content-Length", strconv.Itoa(len(response)))
 	}
 	if mType != mimeNone {
 		w.Header().Set("Content-Type", string(mType))
 	}
 	w.WriteHeader(statusCode)
-	if response != nil {
+	if response != nil && canHaveBody && r.Method != http.MethodHead {
 		glog.V(4).Infof("status %d %s: %s", statusCode, mType, string(response))
 		_, err := w.Write(response)
 		if err != nil {

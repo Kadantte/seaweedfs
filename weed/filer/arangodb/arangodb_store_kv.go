@@ -39,9 +39,35 @@ func (store *ArangodbStore) KvGet(ctx context.Context, key []byte) (value []byte
 	}
 	if err != nil {
 		glog.ErrorfCtx(ctx, "kv get: %s %v", string(key), err)
-		return nil, filer.ErrKvNotFound
+		return nil, err
 	}
 	return arrayToBytes(model.Meta), nil
+}
+
+func (store *ArangodbStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	values := make(map[string][]byte, len(keys))
+	if len(keys) == 0 {
+		return values, nil
+	}
+	docKeys := make([]string, len(keys))
+	for i, key := range keys {
+		docKeys[i] = hashString(".kvstore." + string(key))
+	}
+	models := make([]Model, len(keys))
+	_, errs, err := store.kvCollection.ReadDocuments(ctx, docKeys, models)
+	if err != nil {
+		return nil, fmt.Errorf("kv batch get: %w", err)
+	}
+	for i, key := range keys {
+		if i < len(errs) && errs[i] != nil {
+			if driver.IsNotFound(errs[i]) {
+				continue
+			}
+			return nil, fmt.Errorf("kv batch get: %w", errs[i])
+		}
+		values[string(key)] = arrayToBytes(models[i].Meta)
+	}
+	return values, nil
 }
 
 func (store *ArangodbStore) KvDelete(ctx context.Context, key []byte) (err error) {

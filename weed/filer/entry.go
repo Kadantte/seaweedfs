@@ -48,6 +48,9 @@ type Entry struct {
 	Remote             *filer_pb.RemoteEntry
 	Quota              int64
 	WORMEnforcedAtTsNs int64
+	// CommitTsNs is the meta log event timestamp of the mutation that
+	// produced this version. Zero for pre-field versions; they order by mtime.
+	CommitTsNs int64
 }
 
 func (entry *Entry) Size() uint64 {
@@ -76,6 +79,8 @@ func (entry *Entry) ShallowClone() *Entry {
 	newEntry.Content = entry.Content
 	newEntry.Remote = entry.Remote
 	newEntry.Quota = entry.Quota
+	newEntry.WORMEnforcedAtTsNs = entry.WORMEnforcedAtTsNs
+	newEntry.CommitTsNs = entry.CommitTsNs
 
 	return newEntry
 }
@@ -109,6 +114,7 @@ func (entry *Entry) ToExistingProtoEntry(message *filer_pb.Entry) {
 	message.RemoteEntry = entry.Remote
 	message.Quota = entry.Quota
 	message.WormEnforcedAtTsNs = entry.WORMEnforcedAtTsNs
+	message.CommitTsNs = entry.CommitTsNs
 }
 
 func FromPbEntryToExistingEntry(message *filer_pb.Entry, fsEntry *Entry) {
@@ -122,6 +128,7 @@ func FromPbEntryToExistingEntry(message *filer_pb.Entry, fsEntry *Entry) {
 	fsEntry.Quota = message.Quota
 	fsEntry.FileSize = FileSize(message)
 	fsEntry.WORMEnforcedAtTsNs = message.WormEnforcedAtTsNs
+	fsEntry.CommitTsNs = message.CommitTsNs
 }
 
 func (entry *Entry) ToProtoFullEntry() *filer_pb.FullEntry {
@@ -151,6 +158,13 @@ func maxUint64(x, y uint64) uint64 {
 		return x
 	}
 	return y
+}
+
+// IsDirectoryKeyObject mirrors filer_pb.Entry.IsDirectoryKeyObject, so a
+// promoted file's data is kept.
+func (entry *Entry) IsDirectoryKeyObject() bool {
+	_, isPrefixObject := entry.Extended[s3_constants.SeaweedFSPrefixObject]
+	return entry.IsDirectory() && (entry.Mime != "" || len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.IsInRemoteOnly() || isPrefixObject)
 }
 
 func (entry *Entry) IsExpireS3Enabled() (exist bool) {
@@ -220,6 +234,22 @@ func (entry *Entry) IsS3Versioning() (exist bool) {
 		_, exist = entry.Extended[s3_constants.ExtVersionIdKey]
 	}
 	return exist
+}
+
+// ExpiresAt is when listings start leaving entry out; ok is false for an
+// entry they never leave out: a directory, one with no TTL, and a version of
+// a versioned S3 object.
+func (entry *Entry) ExpiresAt() (expiresAt time.Time, ok bool) {
+	if entry.TtlSec <= 0 || entry.IsDirectory() {
+		return time.Time{}, false
+	}
+	if entry.IsExpireS3Enabled() {
+		if entry.IsS3Versioning() {
+			return time.Time{}, false
+		}
+		return entry.GetS3ExpireTime(), true
+	}
+	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
 }
 
 func (entry *Entry) GetS3ExpireTime() (expireTime time.Time) {

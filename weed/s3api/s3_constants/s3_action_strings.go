@@ -4,21 +4,31 @@ package s3_constants
 // These match the official AWS S3 action format used in IAM and bucket policies
 const (
 	// Object operations
-	S3_ACTION_GET_OBJECT            = "s3:GetObject"
-	S3_ACTION_PUT_OBJECT            = "s3:PutObject"
-	S3_ACTION_DELETE_OBJECT         = "s3:DeleteObject"
-	S3_ACTION_DELETE_OBJECT_VERSION = "s3:DeleteObjectVersion"
-	S3_ACTION_GET_OBJECT_VERSION    = "s3:GetObjectVersion"
-	S3_ACTION_GET_OBJECT_ATTRIBUTES = "s3:GetObjectAttributes"
+	S3_ACTION_GET_OBJECT                    = "s3:GetObject"
+	S3_ACTION_PUT_OBJECT                    = "s3:PutObject"
+	S3_ACTION_DELETE_OBJECT                 = "s3:DeleteObject"
+	S3_ACTION_DELETE_OBJECT_VERSION         = "s3:DeleteObjectVersion"
+	S3_ACTION_GET_OBJECT_VERSION            = "s3:GetObjectVersion"
+	S3_ACTION_GET_OBJECT_ATTRIBUTES         = "s3:GetObjectAttributes"
+	S3_ACTION_GET_OBJECT_VERSION_ATTRIBUTES = "s3:GetObjectVersionAttributes"
 
 	// Object ACL operations
 	S3_ACTION_GET_OBJECT_ACL = "s3:GetObjectAcl"
 	S3_ACTION_PUT_OBJECT_ACL = "s3:PutObjectAcl"
 
+	// Version-specific ACL operations (?acl&versionId)
+	S3_ACTION_GET_OBJECT_VERSION_ACL = "s3:GetObjectVersionAcl"
+	S3_ACTION_PUT_OBJECT_VERSION_ACL = "s3:PutObjectVersionAcl"
+
 	// Object tagging operations
 	S3_ACTION_GET_OBJECT_TAGGING    = "s3:GetObjectTagging"
 	S3_ACTION_PUT_OBJECT_TAGGING    = "s3:PutObjectTagging"
 	S3_ACTION_DELETE_OBJECT_TAGGING = "s3:DeleteObjectTagging"
+
+	// Version-specific tagging operations (?tagging&versionId)
+	S3_ACTION_GET_OBJECT_VERSION_TAGGING    = "s3:GetObjectVersionTagging"
+	S3_ACTION_PUT_OBJECT_VERSION_TAGGING    = "s3:PutObjectVersionTagging"
+	S3_ACTION_DELETE_OBJECT_VERSION_TAGGING = "s3:DeleteObjectVersionTagging"
 
 	// Object retention and legal hold
 	S3_ACTION_GET_OBJECT_RETENTION  = "s3:GetObjectRetention"
@@ -35,6 +45,7 @@ const (
 	S3_ACTION_UPLOAD_PART_COPY       = "s3:UploadPartCopy"
 	S3_ACTION_LIST_PARTS             = "s3:ListMultipartUploadParts"
 	S3_ACTION_LIST_MULTIPART_UPLOADS = "s3:ListBucketMultipartUploads"
+	S3_ACTION_GET_INCOMPLETE_UPLOAD  = "s3:GetIncompleteUpload"
 
 	// Bucket operations
 	S3_ACTION_CREATE_BUCKET        = "s3:CreateBucket"
@@ -77,9 +88,41 @@ const (
 	S3_ACTION_GET_BUCKET_NOTIFICATION = "s3:GetBucketNotification"
 	S3_ACTION_PUT_BUCKET_NOTIFICATION = "s3:PutBucketNotification"
 
+	// Bucket transfer acceleration
+	S3_ACTION_GET_BUCKET_ACCELERATE = "s3:GetAccelerateConfiguration"
+	S3_ACTION_PUT_BUCKET_ACCELERATE = "s3:PutAccelerateConfiguration"
+
 	// Bucket object lock operations
 	S3_ACTION_GET_BUCKET_OBJECT_LOCK = "s3:GetBucketObjectLockConfiguration"
 	S3_ACTION_PUT_BUCKET_OBJECT_LOCK = "s3:PutBucketObjectLockConfiguration"
+
+	// Bucket encryption operations
+	// Note: DELETE bucket encryption uses s3:PutEncryptionConfiguration, matching AWS
+	S3_ACTION_GET_BUCKET_ENCRYPTION = "s3:GetEncryptionConfiguration"
+	S3_ACTION_PUT_BUCKET_ENCRYPTION = "s3:PutEncryptionConfiguration"
+
+	// Bucket request payment operations
+	S3_ACTION_GET_BUCKET_REQUEST_PAYMENT = "s3:GetBucketRequestPayment"
+	S3_ACTION_PUT_BUCKET_REQUEST_PAYMENT = "s3:PutBucketRequestPayment"
+
+	// Bucket public access block operations
+	// Note: DELETE uses s3:PutBucketPublicAccessBlock, matching AWS
+	S3_ACTION_GET_BUCKET_PUBLIC_ACCESS_BLOCK = "s3:GetBucketPublicAccessBlock"
+	S3_ACTION_PUT_BUCKET_PUBLIC_ACCESS_BLOCK = "s3:PutBucketPublicAccessBlock"
+
+	// Bucket ownership controls operations
+	// Note: DELETE uses s3:PutBucketOwnershipControls, matching AWS
+	S3_ACTION_GET_BUCKET_OWNERSHIP_CONTROLS = "s3:GetBucketOwnershipControls"
+	S3_ACTION_PUT_BUCKET_OWNERSHIP_CONTROLS = "s3:PutBucketOwnershipControls"
+
+	S3_ACTION_GET_BUCKET_DEFAULT_STORAGE_CLASS = "s3:GetBucketDefaultStorageClass"
+	S3_ACTION_PUT_BUCKET_DEFAULT_STORAGE_CLASS = "s3:PutBucketDefaultStorageClass"
+
+	// SeaweedFS extension: bucket quota operations
+	// PUT /{bucket}?seaweedfs-quota and GET /{bucket}?seaweedfs-quota
+	// These are SeaweedFS-specific subresources, not part of the AWS S3 API.
+	S3_ACTION_PUT_BUCKET_QUOTA = "s3:PutBucketQuota"
+	S3_ACTION_GET_BUCKET_QUOTA = "s3:GetBucketQuota"
 
 	// Wildcard for all S3 actions
 	S3_ACTION_ALL = "s3:*"

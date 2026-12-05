@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -28,14 +30,24 @@ const (
 	defaultScheduledMaxResults           int32 = 1000
 	defaultScheduledExecutionConcurrency       = 1
 	defaultScheduledPerWorkerConcurrency       = 1
-	maxScheduledExecutionConcurrency           = 128
-	defaultScheduledRetryBackoff               = 5 * time.Second
-	defaultClusterContextTimeout               = 10 * time.Second
-	defaultWaitingBacklogFloor                 = 8
-	defaultWaitingBacklogMultiplier            = 4
-	maxEstimatedRuntimeCap                     = 8 * time.Hour
+	// Hold a job on replica-host workers until their reservation load
+	// reaches this; 0 disables the pin and spills immediately.
+	defaultLocalQueuePin = 5
+	// Wait this long after a home worker disappears before stealing
+	// its queue; 0 steals immediately. Covers a reconnect blink.
+	defaultOrphanRehomeGrace         = 30 * time.Second
+	completedJobEchoGrace            = 30 * time.Second
+	maxScheduledExecutionConcurrency = 128
+	defaultScheduledRetryBackoff     = 5 * time.Second
+	defaultClusterContextTimeout     = 10 * time.Second
+	defaultWaitingBacklogFloor       = 8
+	defaultWaitingBacklogMultiplier  = 4
+	maxEstimatedRuntimeCap           = 8 * time.Hour
 	// How long started jobs may drain past the run window close.
 	scheduledExecutionDrainGrace = 30 * time.Minute
+	// A run whose jobs were given up for want of an executor detects again
+	// this soon, instead of a whole detection interval later.
+	capacityGiveUpRedetectDelay = 10 * time.Minute
 )
 
 type schedulerPolicy struct {
@@ -49,6 +61,12 @@ type schedulerPolicy struct {
 	PerWorkerConcurrency   int
 	RetryLimit             int
 	ExecutorReserveBackoff time.Duration
+	// LocalQueuePin is K: do not spill off replica-host workers while
+	// min(load(pref)) < K. Zero is the old immediate-spill path.
+	LocalQueuePin int
+	// OrphanRehomeGrace is how long a missing home's queue is held
+	// before steal-without-K. Zero steals as soon as the worker is gone.
+	OrphanRehomeGrace time.Duration
 }
 
 // laneSchedulerLoop is the main scheduling goroutine for a single lane.
@@ -125,6 +143,9 @@ func (r *Plugin) runLaneSchedulerIteration(ls *schedulerLaneState) bool {
 		return false
 	}
 
+	if hadJobs, handled := r.schedulerExt().runLane(ls, jobTypes); handled {
+		return hadJobs
+	}
 	if LaneRequiresLock(ls.lane) {
 		return r.runLaneSchedulerIterationSequential(ls, jobTypes)
 	}
@@ -308,7 +329,6 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 	}
 	defer releaseDetectionLock()
 
-	detectionTimeout := policy.DetectionTimeout
 	remaining := time.Until(start.Add(maxRuntime))
 	if remaining <= 0 {
 		r.appendActivity(JobActivity{
@@ -321,16 +341,35 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 		r.recordSchedulerRunComplete(jobType, "timeout")
 		return false
 	}
-	if detectionTimeout <= 0 {
-		detectionTimeout = defaultScheduledDetectionTimeout
-	}
-	if detectionTimeout > remaining {
-		detectionTimeout = remaining
+	detect := func(avoid *streamSession) (*DetectionReport, error) {
+		detectionTimeout := policy.DetectionTimeout
+		if detectionTimeout <= 0 {
+			detectionTimeout = defaultScheduledDetectionTimeout
+		}
+		if remaining := time.Until(start.Add(maxRuntime)); detectionTimeout > remaining {
+			detectionTimeout = remaining
+		}
+		detectCtx, cancelDetect := context.WithTimeout(jobCtx, detectionTimeout)
+		defer cancelDetect()
+		return r.runDetectionWithReport(detectCtx, jobType, clusterContext, policy.MaxResults, avoid)
 	}
 
-	detectCtx, cancelDetect := context.WithTimeout(jobCtx, detectionTimeout)
-	proposals, err := r.RunDetection(detectCtx, jobType, clusterContext, policy.MaxResults)
-	cancelDetect()
+	report, err := detect(nil)
+	// A detector that dropped mid-request gets one replacement pick, steered
+	// off the stream that dropped, in this iteration while the runtime budget
+	// allows; anything else waits for the next cycle, which re-detects anyway.
+	var lost *detectionWorkerDisconnectedError
+	if errors.As(err, &lost) && time.Until(start.Add(maxRuntime)) > 0 {
+		r.recordSchedulerDetectionError(jobType, err)
+		r.appendActivity(JobActivity{
+			JobType:    jobType,
+			Source:     "admin_scheduler",
+			Message:    fmt.Sprintf("scheduled detection retrying on another worker: %v", err),
+			Stage:      "retrying",
+			OccurredAt: timeToPtr(time.Now().UTC()),
+		})
+		report, err = detect(lost.session)
+	}
 	releaseDetectionLock()
 	if err != nil {
 		r.recordSchedulerDetectionError(jobType, err)
@@ -351,6 +390,12 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 		return false
 	}
 
+	if report.Complete.GetSkippedReason() != "" {
+		r.recordSchedulerDetectionSkip(jobType, report.Complete.GetSkippedReason())
+		r.recordSchedulerRunComplete(jobType, "skipped")
+		return false
+	}
+	proposals := report.Proposals
 	r.appendActivity(JobActivity{
 		JobType:    jobType,
 		Source:     "admin_scheduler",
@@ -466,6 +511,8 @@ func (r *Plugin) loadSchedulerPolicy(jobType string) (schedulerPolicy, bool, err
 		PerWorkerConcurrency:   int(adminRuntime.PerWorkerExecutionConcurrency),
 		RetryLimit:             int(adminRuntime.RetryLimit),
 		ExecutorReserveBackoff: 200 * time.Millisecond,
+		LocalQueuePin:          defaultLocalQueuePin,
+		OrphanRehomeGrace:      defaultOrphanRehomeGrace,
 	}
 
 	if policy.DetectionInterval < r.schedulerTick {
@@ -495,6 +542,9 @@ func (r *Plugin) loadSchedulerPolicy(jobType string) (schedulerPolicy, bool, err
 
 	if policy.ExecutionTimeout < defaultScheduledExecutionTimeout {
 		policy.ExecutionTimeout = defaultScheduledExecutionTimeout
+	}
+	if policy.LocalQueuePin < 0 {
+		policy.LocalQueuePin = 0
 	}
 
 	return policy, true, nil
@@ -596,7 +646,7 @@ func deriveSchedulerAdminRuntime(
 	descriptor *plugin_pb.JobTypeDescriptor,
 ) *plugin_pb.AdminRuntimeConfig {
 	if cfg != nil && cfg.AdminRuntime != nil {
-		adminConfig := *cfg.AdminRuntime
+		adminConfig := proto.Clone(cfg.AdminRuntime).(*plugin_pb.AdminRuntimeConfig)
 		// Overlay descriptor defaults for any zero numeric fields. Persisted
 		// configs from older versions have no execution_timeout_seconds, and
 		// without this overlay the scheduler would fall back to the 90s
@@ -628,7 +678,7 @@ func deriveSchedulerAdminRuntime(
 				adminConfig.ExecutionTimeoutSeconds = defaults.ExecutionTimeoutSeconds
 			}
 		}
-		return &adminConfig
+		return adminConfig
 	}
 
 	if descriptor == nil || descriptor.AdminRuntimeDefaults == nil {
@@ -787,9 +837,25 @@ func (r *Plugin) loadSchedulerClusterContext(ctx context.Context) (*plugin_pb.Cl
 	clusterCtx, cancel := context.WithTimeout(ctx, defaultClusterContextTimeout)
 	defer cancel()
 
-	clusterContext, err := r.clusterContextProvider(clusterCtx)
-	if err != nil {
-		return nil, err
+	// The provider may block on master discovery without watching its context.
+	type loaded struct {
+		clusterContext *plugin_pb.ClusterContext
+		err            error
+	}
+	done := make(chan loaded, 1)
+	go func() {
+		clusterContext, err := r.clusterContextProvider(clusterCtx)
+		done <- loaded{clusterContext, err}
+	}()
+	var clusterContext *plugin_pb.ClusterContext
+	select {
+	case result := <-done:
+		if result.err != nil {
+			return nil, result.err
+		}
+		clusterContext = result.clusterContext
+	case <-clusterCtx.Done():
+		return nil, fmt.Errorf("load cluster context: %w", clusterCtx.Err())
 	}
 	if clusterContext == nil {
 		return nil, fmt.Errorf("cluster context provider returned nil")
@@ -813,19 +879,25 @@ func (r *Plugin) dispatchScheduledProposals(
 	// whole dispatch lets manual shell operations interleave between jobs.
 	jobsRequireLock := LaneRequiresLock(JobTypeLane(jobType))
 
-	jobQueue := make(chan *plugin_pb.JobSpec, len(proposals))
+	jobs := make([]*plugin_pb.JobSpec, 0, len(proposals))
 	for index, proposal := range proposals {
-		job := buildScheduledJobSpec(jobType, proposal, index)
-		r.trackExecutionQueued(job)
 		select {
 		case <-r.shutdownCh:
-			close(jobQueue)
-			return 0, 0, 0
+			for _, job := range jobs {
+				r.cancelQueuedJob(job, errSchedulerShutdown)
+			}
+			return 0, 0, len(jobs)
 		default:
-			jobQueue <- job
 		}
+		job := buildScheduledJobSpec(jobType, proposal, index)
+		if !r.schedulerExt().admitJob(job) {
+			continue
+		}
+		r.trackExecutionQueued(job)
+		jobs = append(jobs, job)
 	}
-	close(jobQueue)
+
+	queues := r.assignJobsToWorkerQueues(jobType, jobs, policy)
 
 	var wg sync.WaitGroup
 	var statsMu sync.Mutex
@@ -842,130 +914,133 @@ func (r *Plugin) dispatchScheduledProposals(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-
-		jobLoop:
-			for job := range jobQueue {
+			var blockedSince time.Time
+			for {
 				select {
 				case <-r.shutdownCh:
 					return
 				default:
 				}
-
 				if ctx.Err() != nil {
-					r.cancelQueuedJob(job, ctx.Err())
-					statsMu.Lock()
-					canceledCount++
-					statsMu.Unlock()
+					return
+				}
+				if queues.isEmpty() {
+					return
+				}
+
+				item, targetID := r.takeQueuedJob(queues, jobType, policy)
+				if item == nil {
+					if queues.isEmpty() {
+						return
+					}
+					if blockedSince.IsZero() {
+						blockedSince = time.Now()
+					}
+					if wait, reason := r.executorCapacityOutlook(jobType, policy, time.Since(blockedSince)); !wait {
+						given := r.giveUpQueuedJobs(queues, jobType, reason)
+						statsMu.Lock()
+						canceledCount += given
+						statsMu.Unlock()
+						return
+					}
+					if !waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, policy.ExecutorReserveBackoff) {
+						return
+					}
+					continue
+				}
+				if ctx.Err() != nil {
+					queues.pushFront(item)
+					return
+				}
+
+				executor, release, reserveErr := r.reserveExecutorByID(jobType, policy, targetID, item.job.JobId)
+				if reserveErr != nil {
+					queues.pushFront(item)
+					if ctx.Err() != nil {
+						return
+					}
+					if blockedSince.IsZero() {
+						blockedSince = time.Now()
+					}
+					if !waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, policy.ExecutorReserveBackoff) {
+						return
+					}
+					continue
+				}
+				blockedSince = time.Time{}
+
+				release, started := r.startScheduledJob(queues, item, executor, release)
+				if !started {
+					if !waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, policy.ExecutorReserveBackoff) {
+						return
+					}
 					continue
 				}
 
-				for {
-					select {
-					case <-r.shutdownCh:
-						return
-					default:
+				var releaseJobLock func()
+				if jobsRequireLock && r.schedulerExt().jobHoldsLock(item.job, executor) {
+					var lockErr error
+					releaseJobLock, lockErr = r.acquireAdminLock(fmt.Sprintf("plugin scheduler %s job %s", jobType, item.job.JobId))
+					if lockErr != nil {
+						release()
+						statsMu.Lock()
+						errorCount++
+						statsMu.Unlock()
+						r.appendActivity(JobActivity{
+							JobID:      item.job.JobId,
+							JobType:    item.job.JobType,
+							Source:     "admin_scheduler",
+							Message:    fmt.Sprintf("scheduled execution lock failed: %v", lockErr),
+							Stage:      "failed",
+							OccurredAt: timeToPtr(time.Now().UTC()),
+						})
+						continue
 					}
 					if ctx.Err() != nil {
-						r.cancelQueuedJob(job, ctx.Err())
+						releaseJobLock()
+						release()
+						queues.pushFront(item)
+						return
+					}
+				}
+
+				err := r.executeScheduledJobWithExecutor(ctx, executor, item.job, clusterContext, policy)
+				if releaseJobLock != nil {
+					releaseJobLock()
+				}
+				release()
+				if errors.Is(err, errExecutorAtCapacity) {
+					queues.pushFront(item)
+					if !waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, policy.ExecutorReserveBackoff) {
+						return
+					}
+					continue
+				}
+				if err != nil {
+					if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+						r.cancelQueuedJob(item.job, err)
 						statsMu.Lock()
 						canceledCount++
 						statsMu.Unlock()
-						continue jobLoop
-					}
-
-					executor, release, reserveErr := r.reserveScheduledExecutor(ctx, jobType, policy)
-					if reserveErr != nil {
-						if ctx.Err() != nil {
-							r.cancelQueuedJob(job, ctx.Err())
-							statsMu.Lock()
-							canceledCount++
-							statsMu.Unlock()
-							continue jobLoop
-						}
-						statsMu.Lock()
-						errorCount++
-						statsMu.Unlock()
-						r.appendActivity(JobActivity{
-							JobType:    jobType,
-							Source:     "admin_scheduler",
-							Message:    fmt.Sprintf("scheduled execution reservation failed: %v", reserveErr),
-							Stage:      "failed",
-							OccurredAt: timeToPtr(time.Now().UTC()),
-						})
-						break
-					}
-
-					var releaseJobLock func()
-					if jobsRequireLock {
-						var lockErr error
-						releaseJobLock, lockErr = r.acquireAdminLock(fmt.Sprintf("plugin scheduler %s job %s", jobType, job.JobId))
-						if lockErr != nil {
-							release()
-							statsMu.Lock()
-							errorCount++
-							statsMu.Unlock()
-							r.appendActivity(JobActivity{
-								JobID:      job.JobId,
-								JobType:    job.JobType,
-								Source:     "admin_scheduler",
-								Message:    fmt.Sprintf("scheduled execution lock failed: %v", lockErr),
-								Stage:      "failed",
-								OccurredAt: timeToPtr(time.Now().UTC()),
-							})
-							break
-						}
-						// The lock may have been held by an operator for a
-						// while; re-check the execution window.
-						if ctx.Err() != nil {
-							releaseJobLock()
-							release()
-							r.cancelQueuedJob(job, ctx.Err())
-							statsMu.Lock()
-							canceledCount++
-							statsMu.Unlock()
-							continue jobLoop
-						}
-					}
-
-					err := r.executeScheduledJobWithExecutor(ctx, executor, job, clusterContext, policy)
-					if releaseJobLock != nil {
-						releaseJobLock()
-					}
-					release()
-					if errors.Is(err, errExecutorAtCapacity) {
-						r.trackExecutionQueued(job)
-						if !waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, policy.ExecutorReserveBackoff) {
-							return
-						}
 						continue
 					}
-					if err != nil {
-						if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-							r.cancelQueuedJob(job, err)
-							statsMu.Lock()
-							canceledCount++
-							statsMu.Unlock()
-							continue jobLoop
-						}
-						statsMu.Lock()
-						errorCount++
-						statsMu.Unlock()
-						r.appendActivity(JobActivity{
-							JobID:      job.JobId,
-							JobType:    job.JobType,
-							Source:     "admin_scheduler",
-							Message:    fmt.Sprintf("scheduled execution failed: %v", err),
-							Stage:      "failed",
-							OccurredAt: timeToPtr(time.Now().UTC()),
-						})
-						break
-					}
-
 					statsMu.Lock()
-					successCount++
+					errorCount++
 					statsMu.Unlock()
-					break
+					r.appendActivity(JobActivity{
+						JobID:      item.job.JobId,
+						JobType:    item.job.JobType,
+						Source:     "admin_scheduler",
+						Message:    fmt.Sprintf("scheduled execution failed: %v", err),
+						Stage:      "failed",
+						OccurredAt: timeToPtr(time.Now().UTC()),
+					})
+					continue
 				}
+
+				statsMu.Lock()
+				successCount++
+				statsMu.Unlock()
 			}
 		}()
 	}
@@ -976,18 +1051,103 @@ func (r *Plugin) dispatchScheduledProposals(
 	if drainErr == nil {
 		drainErr = errSchedulerShutdown
 	}
-	for job := range jobQueue {
-		r.cancelQueuedJob(job, drainErr)
+	for _, item := range queues.drain() {
+		r.cancelQueuedJob(item.job, drainErr)
 		canceledCount++
 	}
 
 	return successCount, errorCount, canceledCount
 }
 
+// executorCapacityOutlook decides whether a dispatch goroutine that found
+// no executor for jobType should keep waiting. Capacity held by this lane's
+// own jobs comes back when they complete, so that is worth the wait.
+// Capacity held by other lanes or by work this admin never dispatched
+// clears on a schedule the lane has no view of, and a lane that serialises
+// its job types would idle every other type in it for the whole runtime
+// budget; those jobs are given up now, with the reason, and re-proposed by
+// a detection brought forward to capacityGiveUpRedetectDelay. A missing
+// worker, or a free one that the queue's pin keeps off a busy home, is
+// waited for only as long as the orphan grace.
+func (r *Plugin) executorCapacityOutlook(jobType string, policy schedulerPolicy, blockedFor time.Duration) (bool, string) {
+	executors, err := r.registry.ListExecutors(jobType)
+	if err != nil || len(executors) == 0 {
+		if blockedFor < policy.OrphanRehomeGrace {
+			return true, ""
+		}
+		return false, fmt.Sprintf("no executor worker available for %s", jobType)
+	}
+
+	lane := JobTypeLane(jobType)
+	held := make([]string, 0, len(executors))
+	free := false
+	r.execResMu.Lock()
+	defer r.execResMu.Unlock()
+	for _, executor := range executors {
+		if executor == nil {
+			continue
+		}
+		fits, blocking, limit := r.executorCapacityLocked(executor, jobType, policy)
+		if fits {
+			free = true
+			continue
+		}
+		if blocking.reservedLanes[lane] > 0 {
+			return true, ""
+		}
+		if limit <= 0 {
+			held = append(held, fmt.Sprintf("worker %s accepts no %s jobs", executor.WorkerID, jobType))
+			continue
+		}
+		held = append(held, fmt.Sprintf("worker %s has %d/%d slots used by %s",
+			executor.WorkerID, blocking.total(), limit, blocking.holders()))
+	}
+	if free && (len(held) == 0 || blockedFor < policy.OrphanRehomeGrace) {
+		return true, ""
+	}
+	return false, fmt.Sprintf("no executor capacity for %s: %s", jobType, strings.Join(held, "; "))
+}
+
+// giveUpQueuedJobs cancels whatever is still queued for jobType with the
+// reason no executor can take it, so the lane moves on and the next
+// detection proposes the work again. Returns how many jobs it canceled.
+func (r *Plugin) giveUpQueuedJobs(queues *workerJobQueues, jobType, reason string) int {
+	items := queues.drain()
+	if len(items) == 0 {
+		return 0
+	}
+	r.appendActivity(JobActivity{
+		JobType:    jobType,
+		Source:     "admin_scheduler",
+		Message:    reason,
+		Stage:      "skipped_no_executor",
+		OccurredAt: timeToPtr(time.Now().UTC()),
+	})
+	cause := errors.New(reason)
+	for _, item := range items {
+		r.cancelQueuedJob(item.job, cause)
+	}
+	r.bringDetectionForward(jobType, capacityGiveUpRedetectDelay)
+	return len(items)
+}
+
+// bringDetectionForward schedules jobType's next detection within delay,
+// leaving an earlier one alone. A daily job given up because its worker
+// was briefly full would otherwise wait a day for its next chance.
+func (r *Plugin) bringDetectionForward(jobType string, delay time.Duration) {
+	at := time.Now().UTC().Add(delay)
+	r.schedulerMu.Lock()
+	if next, ok := r.nextDetectionAt[jobType]; !ok || next.After(at) {
+		r.nextDetectionAt[jobType] = at
+	}
+	r.schedulerMu.Unlock()
+}
+
 func (r *Plugin) reserveScheduledExecutor(
 	ctx context.Context,
 	jobType string,
 	policy schedulerPolicy,
+	preferredHosts []string,
 ) (*WorkerSession, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1015,7 +1175,7 @@ func (r *Plugin) reserveScheduledExecutor(
 			return nil, nil, fmt.Errorf("timed out waiting for executor capacity for %s", jobType)
 		}
 
-		executors, err := r.registry.ListExecutors(jobType)
+		executors, err := r.registry.ListExecutors(jobType, preferredHosts...)
 		if err != nil {
 			if !waitForShutdownOrTimerWithContext(r.shutdownCh, ctx, policy.ExecutorReserveBackoff) {
 				if ctx.Err() != nil {
@@ -1026,11 +1186,17 @@ func (r *Plugin) reserveScheduledExecutor(
 			continue
 		}
 
-		for _, executor := range executors {
-			release, ok := r.tryReserveExecutorCapacity(executor, jobType, policy)
-			if !ok {
-				continue
+		pref, rest := partitionByPreferredHost(executors, preferredHosts)
+
+		if len(pref) > 0 {
+			sortExecutorsByLoad(pref, r.executorWorkerLoad)
+			if executor, release, ok := r.tryReserveFirst(pref, jobType, "", policy); ok {
+				return executor, release, nil
 			}
+		}
+
+		sortExecutorsByLoad(rest, r.executorWorkerLoad)
+		if executor, release, ok := r.tryReserveFirst(rest, jobType, "", policy); ok {
 			return executor, release, nil
 		}
 
@@ -1043,108 +1209,315 @@ func (r *Plugin) reserveScheduledExecutor(
 	}
 }
 
-func (r *Plugin) tryReserveExecutorCapacity(
-	executor *WorkerSession,
-	jobType string,
-	policy schedulerPolicy,
-) (func(), bool) {
-	return r.tryReserveExecutorCapacityForLane(executor, jobType, policy, JobTypeLane(jobType))
+func (r *Plugin) tryReserveFirst(executors []*WorkerSession, jobType, jobID string, policy schedulerPolicy) (*WorkerSession, func(), bool) {
+	for _, executor := range executors {
+		release, ok := r.reserveExecutorSlot(executor, jobType, jobID, policy)
+		if ok {
+			return executor, release, true
+		}
+	}
+	return nil, nil, false
 }
 
-// tryReserveExecutorCapacityForLane reserves an execution slot on the
-// per-lane reservation pool so that lanes cannot starve each other.
-func (r *Plugin) tryReserveExecutorCapacityForLane(
+func (r *Plugin) reserveExecutorByID(jobType string, policy schedulerPolicy, workerID, jobID string) (*WorkerSession, func(), error) {
+	workerID = strings.TrimSpace(workerID)
+	if workerID == "" {
+		return nil, nil, fmt.Errorf("executor id is empty")
+	}
+	executors, err := r.registry.ListExecutors(jobType)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, executor := range executors {
+		if executor == nil || executor.WorkerID != workerID {
+			continue
+		}
+		release, ok := r.reserveExecutorSlot(executor, jobType, jobID, policy)
+		if !ok {
+			return nil, nil, errExecutorAtCapacity
+		}
+		return executor, release, nil
+	}
+	return nil, nil, fmt.Errorf("executor %s is not available for %s", workerID, jobType)
+}
+
+func sortExecutorsByLoad(executors []*WorkerSession, load func(*WorkerSession) int) {
+	sort.SliceStable(executors, func(i, j int) bool {
+		if executors[i] == nil {
+			return false
+		}
+		if executors[j] == nil {
+			return true
+		}
+		li, lj := load(executors[i]), load(executors[j])
+		if li != lj {
+			return li < lj
+		}
+		return executors[i].WorkerID < executors[j].WorkerID
+	})
+}
+
+// execReservation is an execution slot this admin holds on a worker for one
+// job, from the moment the job is picked until its completion is handled.
+// The job id is what tells a slot the admin already counts from one only the
+// worker's heartbeat knows about. The worker reports the completion before
+// the heartbeat that frees the slot, so a released reservation is kept for
+// completedJobEchoGrace to claim that echo.
+type execReservation struct {
+	workerID   string
+	jobType    string
+	jobID      string
+	reservedAt time.Time
+	releasedAt time.Time
+}
+
+// executorLoad is how many execution slots on one worker the admin must
+// treat as taken. reserved is this admin's own reservations, including the
+// echo of a job it just completed; foreign is work the worker reports that
+// no reservation covers: manual runs and work still running from before a
+// reconnect.
+type executorLoad struct {
+	reserved   int
+	foreign    int
+	unitemized int
+	// The lane of each reservation and the job types behind the whole load,
+	// so a blocked dispatch can tell whether the load is its own lane's and
+	// name what holds the worker when it is not.
+	reservedLanes map[SchedulerLane]int
+	byType        map[string]int
+}
+
+func (l executorLoad) total() int {
+	return l.reserved + l.foreign
+}
+
+// holders names the job types behind the load, busiest first.
+func (l executorLoad) holders() string {
+	if len(l.byType) == 0 {
+		return "work the worker did not itemize"
+	}
+	types := make([]string, 0, len(l.byType))
+	for jobType := range l.byType {
+		types = append(types, jobType)
+	}
+	sort.Slice(types, func(i, j int) bool {
+		if l.byType[types[i]] != l.byType[types[j]] {
+			return l.byType[types[i]] > l.byType[types[j]]
+		}
+		return types[i] < types[j]
+	})
+	parts := make([]string, 0, len(types)+1)
+	add := func(holder string, n int) {
+		if n > 1 {
+			holder = fmt.Sprintf("%s x%d", holder, n)
+		}
+		parts = append(parts, holder)
+	}
+	for _, jobType := range types {
+		add(jobType, l.byType[jobType])
+	}
+	if l.unitemized > 0 {
+		add("unitemized work", l.unitemized)
+	}
+	out := strings.Join(parts, ", ")
+	if l.reserved == 0 {
+		out += " this admin did not dispatch"
+	}
+	return out
+}
+
+// executorLoadLocked tallies the worker's slots as the admin sees them:
+// jobType "" counts work of every type, otherwise only that type. A
+// heartbeat entry whose job id matches a reservation is the same slot seen
+// twice and counts once. Slots the worker counts without itemizing them go
+// first to this admin's jobs it does not list, and only from a heartbeat
+// that came after the job's reservation: a pending job's from then on, a
+// completed job's until the worker's next heartbeat. The rest are of unknown
+// type and count against every type. Caller holds r.execResMu.
+func (r *Plugin) executorLoadLocked(executor *WorkerSession, jobType string) executorLoad {
+	load := executorLoad{
+		reservedLanes: make(map[SchedulerLane]int),
+		byType:        make(map[string]int),
+	}
+	if executor == nil {
+		return load
+	}
+	countReserved := func(res execReservation) {
+		if jobType != "" && res.jobType != jobType {
+			return
+		}
+		load.reserved++
+		load.reservedLanes[JobTypeLane(res.jobType)]++
+		load.byType[res.jobType]++
+	}
+	running := executor.Heartbeat.GetRunningWork()
+	listed := make(map[string]struct{}, len(running))
+	unitemized := int(executor.Heartbeat.GetExecutionSlotsUsed())
+	for _, work := range running {
+		if work.GetKind() == plugin_pb.WorkKind_WORK_KIND_EXECUTION {
+			listed[work.GetWorkId()] = struct{}{}
+			unitemized--
+		}
+	}
+	workerID := strings.TrimSpace(executor.WorkerID)
+	claimed := make(map[string]struct{})
+	var unlistedEchoes []execReservation
+	now := time.Now()
+	for token, res := range r.execRes {
+		released := !res.releasedAt.IsZero()
+		if released && now.Sub(res.releasedAt) > completedJobEchoGrace {
+			delete(r.execRes, token)
+			continue
+		}
+		if res.workerID != workerID {
+			continue
+		}
+		isListed := false
+		if res.jobID != "" {
+			claimed[res.jobID] = struct{}{}
+			_, isListed = listed[res.jobID]
+		}
+		switch {
+		case !released:
+			if !isListed && !executor.heartbeatAt.Before(res.reservedAt) {
+				unitemized--
+			}
+			countReserved(res)
+		case isListed:
+			countReserved(res)
+		case !executor.heartbeatAt.Before(res.reservedAt) && executor.heartbeatAt.Before(res.releasedAt):
+			unlistedEchoes = append(unlistedEchoes, res)
+		}
+	}
+	sort.Slice(unlistedEchoes, func(i, j int) bool {
+		return unlistedEchoes[i].releasedAt.After(unlistedEchoes[j].releasedAt)
+	})
+	for _, res := range unlistedEchoes {
+		if unitemized <= 0 {
+			break
+		}
+		unitemized--
+		countReserved(res)
+	}
+	if unitemized > 0 {
+		load.foreign += unitemized
+		load.unitemized = unitemized
+	}
+	for _, work := range running {
+		if work.GetKind() != plugin_pb.WorkKind_WORK_KIND_EXECUTION {
+			continue
+		}
+		if _, ok := claimed[work.GetWorkId()]; ok {
+			continue
+		}
+		if jobType != "" && work.GetJobType() != jobType {
+			continue
+		}
+		load.foreign++
+		load.byType[work.GetJobType()]++
+	}
+	return load
+}
+
+// executorCapacityLocked reports whether one more jobType job fits on the
+// worker. per_worker_execution_concurrency is a per-job-type limit, so it is
+// checked against jobType work alone; the worker's advertised slot total is
+// checked against work of every type. When the job does not fit, the load
+// and the limit that refused it come back for the caller to act on or
+// report. Caller holds r.execResMu.
+func (r *Plugin) executorCapacityLocked(executor *WorkerSession, jobType string, policy schedulerPolicy) (bool, executorLoad, int) {
+	limit := schedulerWorkerExecutionLimit(executor, jobType, policy)
+	if limit <= 0 {
+		return false, executorLoad{}, 0
+	}
+	if load := r.executorLoadLocked(executor, jobType); load.total() >= limit {
+		return false, load, limit
+	}
+	if total := int(executor.Heartbeat.GetExecutionSlotsTotal()); total > 0 {
+		if load := r.executorLoadLocked(executor, ""); load.total() >= total {
+			return false, load, total
+		}
+	}
+	return true, executorLoad{}, limit
+}
+
+func (r *Plugin) executorHasCapacity(executor *WorkerSession, jobType string, policy schedulerPolicy) bool {
+	if executor == nil || strings.TrimSpace(executor.WorkerID) == "" {
+		return false
+	}
+	r.execResMu.Lock()
+	defer r.execResMu.Unlock()
+	fits, _, _ := r.executorCapacityLocked(executor, jobType, policy)
+	return fits
+}
+
+// executorWorkerLoad is the worker's load across every job type, the
+// number to balance by.
+func (r *Plugin) executorWorkerLoad(executor *WorkerSession) int {
+	if executor == nil {
+		return 0
+	}
+	r.execResMu.Lock()
+	defer r.execResMu.Unlock()
+	return r.executorLoadLocked(executor, "").total()
+}
+
+// reserveExecutorSlot holds a slot on the worker for jobID if one more
+// jobType job fits. The release returned gives it back; the reservation
+// is the admin's own count of the slot until then.
+func (r *Plugin) reserveExecutorSlot(
 	executor *WorkerSession,
 	jobType string,
+	jobID string,
 	policy schedulerPolicy,
-	lane SchedulerLane,
 ) (func(), bool) {
 	if executor == nil || strings.TrimSpace(executor.WorkerID) == "" {
 		return nil, false
 	}
 
-	limit := schedulerWorkerExecutionLimit(executor, jobType, policy)
-	if limit <= 0 {
+	r.execResMu.Lock()
+	defer r.execResMu.Unlock()
+	if fits, _, _ := r.executorCapacityLocked(executor, jobType, policy); !fits {
 		return nil, false
 	}
-	heartbeatUsed := 0
-	if executor.Heartbeat != nil && executor.Heartbeat.ExecutionSlotsUsed > 0 {
-		heartbeatUsed = int(executor.Heartbeat.ExecutionSlotsUsed)
-	}
-
-	workerID := strings.TrimSpace(executor.WorkerID)
-
-	ls := r.lanes[lane]
-	if ls == nil {
-		// Fallback to global reservations if lane state is missing.
-		r.schedulerExecMu.Lock()
-		reserved := r.schedulerExecReservations[workerID]
-		if heartbeatUsed+reserved >= limit {
-			r.schedulerExecMu.Unlock()
-			return nil, false
+	jobID = strings.TrimSpace(jobID)
+	if jobID != "" {
+		for token, res := range r.execRes {
+			if res.jobID == jobID && !res.releasedAt.IsZero() {
+				delete(r.execRes, token)
+			}
 		}
-		r.schedulerExecReservations[workerID] = reserved + 1
-		r.schedulerExecMu.Unlock()
-		release := func() { r.releaseExecutorCapacity(workerID) }
-		return release, true
 	}
-
-	ls.execMu.Lock()
-	reserved := ls.execRes[workerID]
-	if heartbeatUsed+reserved >= limit {
-		ls.execMu.Unlock()
-		return nil, false
+	r.execResSeq++
+	token := r.execResSeq
+	r.execRes[token] = execReservation{
+		workerID:   strings.TrimSpace(executor.WorkerID),
+		jobType:    jobType,
+		jobID:      jobID,
+		reservedAt: time.Now(),
 	}
-	ls.execRes[workerID] = reserved + 1
-	ls.execMu.Unlock()
-
 	release := func() {
-		r.releaseExecutorCapacityForLane(workerID, lane)
+		r.execResMu.Lock()
+		defer r.execResMu.Unlock()
+		res, ok := r.execRes[token]
+		if !ok || !res.releasedAt.IsZero() {
+			return
+		}
+		if res.jobID == "" {
+			delete(r.execRes, token)
+			return
+		}
+		res.releasedAt = time.Now()
+		r.execRes[token] = res
 	}
 	return release, true
 }
 
-// releaseExecutorCapacityForLane releases a reservation from the per-lane pool.
-func (r *Plugin) releaseExecutorCapacityForLane(workerID string, lane SchedulerLane) {
-	workerID = strings.TrimSpace(workerID)
-	if workerID == "" {
-		return
-	}
-
-	ls := r.lanes[lane]
-	if ls == nil {
-		r.releaseExecutorCapacity(workerID)
-		return
-	}
-
-	ls.execMu.Lock()
-	defer ls.execMu.Unlock()
-
-	current := ls.execRes[workerID]
-	if current <= 1 {
-		delete(ls.execRes, workerID)
-		return
-	}
-	ls.execRes[workerID] = current - 1
-}
-
-func (r *Plugin) releaseExecutorCapacity(workerID string) {
-	workerID = strings.TrimSpace(workerID)
-	if workerID == "" {
-		return
-	}
-
-	r.schedulerExecMu.Lock()
-	defer r.schedulerExecMu.Unlock()
-
-	current := r.schedulerExecReservations[workerID]
-	if current <= 1 {
-		delete(r.schedulerExecReservations, workerID)
-		return
-	}
-	r.schedulerExecReservations[workerID] = current - 1
-}
-
+// schedulerWorkerExecutionLimit is the most jobType jobs one worker may run
+// at once for this admin: per_worker_execution_concurrency, capped by what
+// the worker declared for the type and by its slot total. It bounds jobType
+// work alone; other job types on the same worker count only against the
+// slot total (see executorCapacityLocked).
 func schedulerWorkerExecutionLimit(executor *WorkerSession, jobType string, policy schedulerPolicy) int {
 	limit := policy.PerWorkerConcurrency
 	if limit <= 0 {
@@ -1577,6 +1950,8 @@ func (r *Plugin) DispatchProposals(
 			ExecutionTimeout:       defaultScheduledExecutionTimeout,
 			RetryBackoff:           defaultScheduledRetryBackoff,
 			ExecutorReserveBackoff: 200 * time.Millisecond,
+			LocalQueuePin:          defaultLocalQueuePin,
+			OrphanRehomeGrace:      defaultOrphanRehomeGrace,
 		}
 	}
 

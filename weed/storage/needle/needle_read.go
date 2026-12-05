@@ -39,7 +39,13 @@ func (n *Needle) DiskSize(version Version) int64 {
 
 func ReadNeedleBlob(r backend.BackendStorageFile, offset int64, size Size, version Version) (dataSlice []byte, err error) {
 
+	if size.IsDeleted() {
+		return nil, fmt.Errorf("invalid needle size %d: %w", size, ErrorSizeInvalid)
+	}
 	dataSize := GetActualSize(size, version)
+	if int64(int(dataSize)) != dataSize {
+		return nil, fmt.Errorf("needle size %d does not fit in memory: %w", size, ErrorSizeInvalid)
+	}
 	dataSlice = make([]byte, int(dataSize))
 
 	var n int
@@ -67,14 +73,14 @@ func (n *Needle) ReadBytes(bytes []byte, offset int64, size Size, version Versio
 		return fmt.Errorf("%w: entry not found: offset %d found id %x size %d, expected size %d", ErrorSizeMismatch, offset, n.Id, n.Size, size)
 	}
 	if version == Version1 {
-		n.Data = bytes[NeedleHeaderSize : NeedleHeaderSize+size]
+		n.Data = bytes[NeedleHeaderSize : NeedleHeaderSize+int(size)]
 	} else {
 		err := n.readNeedleDataVersion2(bytes[NeedleHeaderSize : NeedleHeaderSize+int(size)])
 		if err != nil && err != io.EOF {
 			return err
 		}
 	}
-	err = n.readNeedleTail(bytes[NeedleHeaderSize+size:], version)
+	err = n.readNeedleTail(bytes[NeedleHeaderSize+int(size):], version)
 	if err != nil {
 		return err
 	}
@@ -110,7 +116,7 @@ func (n *Needle) readNeedleDataVersion2(bytes []byte) (err error) {
 	if index < lenBytes {
 		n.DataSize = util.BytesToUint32(bytes[index : index+4])
 		index = index + 4
-		if int(n.DataSize)+index > lenBytes {
+		if uint64(n.DataSize)+uint64(index) > uint64(lenBytes) {
 			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorIndexOutOfRange).Inc()
 			return fmt.Errorf("index out of range %d: %w", 1, ErrorCorrupted)
 		}
@@ -122,10 +128,14 @@ func (n *Needle) readNeedleDataVersion2(bytes []byte) (err error) {
 }
 func (n *Needle) readNeedleDataVersion2NonData(bytes []byte) (index int, err error) {
 	lenBytes := len(bytes)
-	if index < lenBytes {
-		n.Flags = bytes[index]
-		index = index + 1
+	if lenBytes == 0 {
+		return 0, nil
 	}
+	flags := bytes[index]
+	// A scanner may use the timestamp after a body read error. Expose its
+	// flag only once the timestamp itself has been decoded.
+	n.Flags = flags &^ FlagHasLastModifiedDate
+	index++
 	if index < lenBytes && n.HasName() {
 		n.NameSize = uint8(bytes[index])
 		index = index + 1
@@ -146,12 +156,13 @@ func (n *Needle) readNeedleDataVersion2NonData(bytes []byte) (index int, err err
 		n.Mime = bytes[index : index+int(n.MimeSize)]
 		index = index + int(n.MimeSize)
 	}
-	if index < lenBytes && n.HasLastModifiedDate() {
+	if index < lenBytes && flags&FlagHasLastModifiedDate != 0 {
 		if LastModifiedBytesLength+index > lenBytes {
 			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorIndexOutOfRange).Inc()
 			return index, fmt.Errorf("index out of range %d: %w", 4, ErrorCorrupted)
 		}
 		n.LastModified = util.BytesToUint64(bytes[index : index+LastModifiedBytesLength])
+		n.SetHasLastModifiedDate()
 		index = index + LastModifiedBytesLength
 	}
 	if index < lenBytes && n.HasTtl() {
@@ -224,8 +235,14 @@ func (n *Needle) ReadNeedleBody(r backend.BackendStorageFile, version Version, o
 
 func (n *Needle) ReadNeedleBodyBytes(needleBody []byte, version Version) (err error) {
 
-	if len(needleBody) <= 0 {
-		return nil
+	// n.Size comes from the on-disk header, so a corrupted header can carry a
+	// negative size or one the body cannot hold along with its tail. Deriving
+	// the tail from the version's own layout keeps the bound exact for every
+	// on-disk format.
+	tailSize := NeedleBodyLength(n.Size, version) - int64(n.Size) - int64(PaddingLength(n.Size, version))
+	if n.Size < 0 || int64(n.Size)+tailSize > int64(len(needleBody)) {
+		stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorIndexOutOfRange).Inc()
+		return fmt.Errorf("needle %v size %d out of range for body length %d: %w", n.Id, n.Size, len(needleBody), ErrorCorrupted)
 	}
 	switch version {
 	case Version1:

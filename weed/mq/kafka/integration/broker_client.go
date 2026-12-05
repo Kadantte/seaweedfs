@@ -2,7 +2,6 @@ package integration
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"strings"
@@ -22,9 +21,8 @@ import (
 )
 
 const (
-	brokerHealthCheckTimeout  = 5 * time.Second
-	brokerHealthCheckAttempts = 3
-	brokerHealthCheckBackoff  = 250 * time.Millisecond
+	brokerHealthCheckTimeout = 5 * time.Second
+	brokerHealthCheckBackoff = 250 * time.Millisecond
 )
 
 // NewBrokerClientWithFilerAccessor creates a client with a shared filer accessor
@@ -60,6 +58,7 @@ func NewBrokerClientWithFilerAccessor(brokerAddress string, filerClientAccessor 
 	return &BrokerClient{
 		filerClientAccessor:         filerClientAccessor,
 		brokerAddress:               brokerAddress,
+		grpcDialOption:              grpcDialOption,
 		conn:                        conn,
 		client:                      client,
 		publishers:                  make(map[string]*BrokerPublisherSession),
@@ -78,12 +77,9 @@ func (bc *BrokerClient) Close() error {
 
 	// Close all publisher streams
 	bc.publishersLock.Lock()
-	for key, session := range bc.publishers {
-		if session.Stream != nil {
-			_ = session.Stream.CloseSend()
-		}
-		delete(bc.publishers, key)
-	}
+	// Cancelling bc.ctx above stops every publish stream, including remote
+	// leaders. CloseSend must not race a Send in progress.
+	clear(bc.publishers)
 	bc.publishersLock.Unlock()
 
 	// Close all subscriber streams
@@ -102,14 +98,17 @@ func (bc *BrokerClient) Close() error {
 	return bc.conn.Close()
 }
 
-// HealthCheck verifies the broker connection is working
+// HealthCheck verifies the broker connection is working. A freshly announced
+// broker may still be acquiring its balancer lock, so keep retrying for the
+// same window cluster discovery waits out.
 func (bc *BrokerClient) HealthCheck() error {
 	if bc.client == nil {
 		return fmt.Errorf("broker client not connected")
 	}
 
+	deadline := time.Now().Add(clusterNodeDiscoveryTimeout)
 	var lastErr error
-	for attempt := 1; attempt <= brokerHealthCheckAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		ctx, cancel := context.WithTimeout(bc.ctx, brokerHealthCheckTimeout)
 		_, err := bc.client.FindBrokerLeader(ctx, &mq_pb.FindBrokerLeaderRequest{})
 		cancel()
@@ -117,17 +116,18 @@ func (bc *BrokerClient) HealthCheck() error {
 			return nil
 		}
 		lastErr = err
-		if attempt == brokerHealthCheckAttempts {
+		if !time.Now().Before(deadline) {
 			break
 		}
+		backoff := min(time.Duration(attempt)*brokerHealthCheckBackoff, time.Second)
 		select {
 		case <-bc.ctx.Done():
 			return bc.ctx.Err()
-		case <-time.After(time.Duration(attempt) * brokerHealthCheckBackoff):
+		case <-time.After(backoff):
 		}
 	}
 
-	return fmt.Errorf("broker health check failed after %d attempts: %v", brokerHealthCheckAttempts, lastErr)
+	return fmt.Errorf("broker health check failed after %v: %v", clusterNodeDiscoveryTimeout, lastErr)
 }
 
 // GetPartitionRangeInfo gets comprehensive range information from SeaweedMQ broker's native range manager
@@ -144,21 +144,29 @@ func (bc *BrokerClient) GetPartitionRangeInfo(topic string, partition int32) (*P
 	}
 
 	// Get the actual partition assignment for this Kafka partition
-	actualPartition, err := bc.getActualPartitionAssignment(topic, partition)
+	actualPartition, leader, err := bc.getActualPartitionAssignment(bc.ctx, topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get actual partition assignment: %v", err)
 	}
 
-	// Call the broker's gRPC method
-	resp, err := bc.client.GetPartitionRangeInfo(context.Background(), &mq_pb.GetPartitionRangeInfoRequest{
-		Topic:     pbTopic,
-		Partition: actualPartition,
+	// Only the leader's log buffer holds the unflushed tail of the range.
+	var resp *mq_pb.GetPartitionRangeInfoResponse
+	err = bc.withLeaderClient(leader, func(client mq_pb.SeaweedMessagingClient) (rpcErr error) {
+		resp, rpcErr = client.GetPartitionRangeInfo(bc.ctx, &mq_pb.GetPartitionRangeInfoRequest{
+			Topic:     pbTopic,
+			Partition: actualPartition,
+		})
+		return rpcErr
 	})
 	if err != nil {
+		if bc.ctx.Err() == nil {
+			bc.invalidatePartitionAssignment(topic)
+		}
 		return nil, fmt.Errorf("failed to get partition range info from broker: %v", err)
 	}
 
 	if resp.Error != "" {
+		bc.invalidatePartitionAssignment(topic)
 		return nil, fmt.Errorf("broker error: %s", resp.Error)
 	}
 
@@ -307,64 +315,15 @@ func (bc *BrokerClient) getOffsetRangeFromChunkMetadata(topic string, partition 
 		return 0, 0, nil
 	}
 
-	// Scan all message files to find the highest offset_max and lowest offset_min
 	partitionPath := fmt.Sprintf("%s/%s", versionPath, partitionDir)
-	highWaterMark = 0
-	earliestOffset = -1 // -1 indicates no data found yet
-
 	err = bc.filerClientAccessor.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		stream, err := client.ListEntries(context.Background(), &filer_pb.ListEntriesRequest{
-			Directory: partitionPath,
-		})
-		if err != nil {
-			return err
-		}
-
-		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			if resp.Entry != nil && !resp.Entry.IsDirectory && resp.Entry.Name != "checkpoint.offset" {
-				// Check for offset ranges in Extended attributes (both log files and parquet files)
-				if resp.Entry.Extended != nil {
-					// Track maximum offset for high water mark
-					if maxOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMax]; exists && len(maxOffsetBytes) == 8 {
-						maxOffset := int64(binary.BigEndian.Uint64(maxOffsetBytes))
-						if maxOffset > highWaterMark {
-							highWaterMark = maxOffset
-						}
-					}
-
-					// Track minimum offset for earliest offset
-					if minOffsetBytes, exists := resp.Entry.Extended[mq.ExtendedAttrOffsetMin]; exists && len(minOffsetBytes) == 8 {
-						minOffset := int64(binary.BigEndian.Uint64(minOffsetBytes))
-						if earliestOffset == -1 || minOffset < earliestOffset {
-							earliestOffset = minOffset
-						}
-					}
-				}
-			}
-		}
-		return nil
+		r, scanErr := mq.ReadOffsetRange(context.Background(), client, partitionPath)
+		earliestOffset, highWaterMark = r.Bounds()
+		return scanErr
 	})
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to scan message files: %v", err)
 	}
-
-	// High water mark is the next offset after the highest written offset
-	if highWaterMark > 0 {
-		highWaterMark++
-	}
-
-	// If no data found, set earliest offset to 0
-	if earliestOffset == -1 {
-		earliestOffset = 0
-	}
-
 	return earliestOffset, highWaterMark, nil
 }
 

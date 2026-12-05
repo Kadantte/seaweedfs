@@ -101,6 +101,22 @@ var (
 			Help:      "admin lock",
 		}, []string{"client"})
 
+	MasterVolumeGrowthFrozen = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemMaster,
+			Name:      "volume_growth_frozen",
+			Help:      "1 while volume growth is frozen after detected master state loss",
+		})
+
+	MasterDuplicateVolumeIds = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemMaster,
+			Name:      "duplicate_volume_ids",
+			Help:      "volume id registered under two different layouts",
+		}, []string{"collection", "volumeId"})
+
 	MasterReceivedHeartbeatCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -142,6 +158,14 @@ var (
 			Name:      "under_replicated_volumes",
 			Help:      "Current number of volumes that do not have enough replicas per collection/layout. 0 = healthy.",
 		}, []string{"collection", "disk", "rp", "ttl"})
+
+	MasterWritableVolumesPerDisk = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemMaster,
+			Name:      "writable_volumes_per_disk",
+			Help:      "Number of writable volumes of a volume layout with a replica on the disk; state=crowded counts those past the grow threshold.",
+		}, []string{"collection", "disk", "rp", "ttl", "data_center", "rack", "node", "disk_id", "state"})
 
 	// MasterVolumeCreationCounter counts volume creation (growth) operations by result (success, failure).
 	// Volume growth is orchestrated by the master, so this metric is exported by the master process.
@@ -202,6 +226,25 @@ var (
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
 		}, []string{"type"})
 
+	// The mounts and the S3 gateway reach the filer over gRPC; the request
+	// counter and histogram above see its HTTP API only.
+	FilerGrpcRequestCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "grpc_request_total",
+			Help:      "Counter of filer gRPC requests, by method and gRPC status code.",
+		}, []string{"method", "code"})
+
+	FilerGrpcRequestHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "grpc_request_seconds",
+			Help:      "Bucketed histogram of filer gRPC request processing time, by method.",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
+		}, []string{"method"})
+
 	FilerInFlightRequestsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -258,6 +301,51 @@ var (
 			Help:      "Number of metadata subscribers currently parked waiting to read past a gap in the metadata log.",
 		}, []string{"scope"})
 
+	// Delivery observability for the metadata subscription paths: lag at send
+	// time, hold durations, ring fall-offs, the delivery claim and the peer
+	// low-watermarks, so a late delivery can be attributed to a mechanism.
+	FilerSubscribeDeliveryLagSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "subscribe_delivery_lag_seconds",
+			Help:      "Seconds from a metadata event's mutation until the filer sends it to the subscriber's stream, measured after the send-queue wait and the actual gRPC send (excludes client receipt): scope=local on the filer's own stream, scope=aggregated on the multi-filer stream.",
+			Buckets:   []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 300},
+		}, []string{"scope"})
+
+	FilerSubscribeHoldSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "subscribe_hold_seconds",
+			Help:      "How long an aggregated metadata read stayed held at one entry before the peers' watermark released it: scope=memory at the delivery watermark, scope=disk at the flush watermark.",
+			Buckets:   []float64{0.05, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300},
+		}, []string{"scope"})
+
+	FilerSubscribeResumeFromDisk = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "subscribe_resume_from_disk",
+			Help:      "Times a metadata subscriber fell off the in-memory ring and resumed from the persisted log (delivery then follows the per-minute flush).",
+		}, []string{"scope"})
+
+	FilerMetaDeliveryClaimAgeSeconds = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "meta_delivery_claim_age_seconds",
+			Help:      "Seconds the filer's delivery claim (what it tells peer aggregators it has delivered through) trails the clock: capped by the oldest commit stamp still in flight.",
+		})
+
+	FilerMetaPeerLowWatermarkAgeSeconds = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "meta_peer_low_watermark_age_seconds",
+			Help:      "Seconds the peers' low-watermark trails the clock (kind=delivery bounds in-memory aggregated reads, kind=flush bounds persisted-log reads); -1 while a tracked peer has not signalled yet.",
+		}, []string{"kind"})
+
 	FilerMetaAggregatorReplayFailures = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -284,6 +372,22 @@ var (
 			Help:      "Counter of filer store requests.",
 		}, []string{"store", "type"})
 
+	FilerRemoteDeletionTombstones = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "remote_deletion_tombstones",
+			Help:      "Paths deleted under a remote mount whose remote delete the write-back daemon has not consumed yet.",
+		})
+
+	FilerRemoteDeletionTombstonesFull = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "remote_deletion_tombstones_full",
+			Help:      "1 from a delete the full table could not record until the table has room and that delete is past the TTL; lazy remote fetches are off meanwhile. 0 otherwise.",
+		})
+
 	FilerStoreHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: Namespace,
@@ -299,6 +403,78 @@ var (
 			Subsystem: subsystemFilerSync,
 			Name:      "sync_offset",
 			Help:      "The offset of the filer synchronization service.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncEventsReceivedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "events_received_total",
+			Help:      "Counter of metadata events read off the source subscription stream.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncEventsProcessedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "events_processed_total",
+			Help:      "Counter of metadata events successfully replicated to the target.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncEventsFailedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "events_failed_total",
+			Help:      "Counter of metadata events that failed after retries; the sync offset is held at the oldest failure so it is replayed on restart.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncInFlightJobsGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "in_flight_jobs",
+			Help:      "Number of sync jobs currently being replicated; pinned at the concurrency limit means the sync itself is the bottleneck.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncReceivedBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "received_bytes_total",
+			Help:      "Counter of chunk data bytes carried by received events: new chunks the old entry does not already have, so deletes, renames, and attribute-only updates count zero.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncProcessedBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "processed_bytes_total",
+			Help:      "Counter of chunk data bytes carried by successfully replicated events.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncFailedBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "failed_bytes_total",
+			Help:      "Counter of chunk data bytes carried by events that failed after retries.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncInFlightBytesGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "in_flight_bytes",
+			Help:      "Chunk data bytes carried by the jobs currently being replicated; distinguishes workers stuck on a few large files from many small ones.",
+		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
+
+	FilerSyncLagSecondsGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFilerSync,
+			Name:      "lag_seconds",
+			Help:      "How far the replicated watermark trails the source filer, in seconds.",
 		}, []string{"sourceFiler", "targetFiler", "clientName", "path"})
 
 	VolumeServerStartTimeSeconds = prometheus.NewGauge(
@@ -340,6 +516,14 @@ var (
 			Name:      "vacuuming_commit_count",
 			Help:      "Counter of volume vacuuming commit counter",
 		}, []string{"success"})
+
+	VolumeServerVacuumingDroppedNeedlesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "vacuuming_dropped_needles",
+			Help:      "Counter of live needles dropped by vacuum because their data could not be read back intact.",
+		}, []string{"collection"})
 
 	VolumeServerVacuumingHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -383,6 +567,14 @@ var (
 			Help:      "Number of read only volumes.",
 		}, []string{"collection", "type"})
 
+	VolumeServerEcShardDiskMismatchGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "ec_shard_disk_mismatch",
+			Help:      "Mounted EC shards whose file on disk is gone or replaced (ghost) or changed size (stale_size).",
+		}, []string{"reason"})
+
 	VolumeServerMaxVolumeCounter = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -414,6 +606,22 @@ var (
 			Name:      "disk_error_status",
 			Help:      "Disk error status",
 		}, []string{"name", "type"})
+
+	VolumeServerStorageIoErrorCounter = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "storage_io_error_total",
+			Help:      "Counter of storage read/write EIO errors on volumes and EC shards.",
+		})
+
+	VolumeServerIoQuarantineGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "io_quarantine",
+			Help:      "Number of volumes or EC shards quarantined due to storage IO errors.",
+		}, []string{"kind"})
 
 	VolumeServerConcurrentDownloadLimit = prometheus.NewGauge(
 		prometheus.GaugeOpts{
@@ -564,6 +772,26 @@ var (
 			Help:      "Counter of EC shard rebuild operations by result.",
 		}, []string{"result"})
 
+	// VolumeServerECReconstructedIntervalCounter counts reads of an EC shard
+	// interval that could not be read directly and were served by reconstructing
+	// it from the other shards. success means the reconstruction produced data,
+	// not that the needle then passed validation.
+	VolumeServerECReconstructedIntervalCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "ec_reconstructed_interval_total",
+			Help:      "Reads of an EC interval served by reconstructing from other shards; success means reconstruction produced data, not that the needle passed validation.",
+		}, []string{"result"})
+
+	VolumeServerEcShardCopyFailures = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "ec_shard_copy_failures_total",
+			Help:      "Counter of failed EC shard copies into this server by collection and reason.",
+		}, []string{"collection", "reason"})
+
 	S3RequestCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -571,6 +799,14 @@ var (
 			Name:      "request_total",
 			Help:      "Counter of s3 requests.",
 		}, []string{"type", "code", "bucket"})
+
+	S3ReadAbortedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "read_aborted_total",
+			Help:      "Counter of s3 object reads that failed after the response status was sent, by bucket and cause.",
+		}, []string{"bucket", "cause"})
 
 	S3HandlerCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -597,6 +833,14 @@ var (
 			Help:      "Bucketed histogram of s3 time to first byte request processing time.",
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 27),
 		}, []string{"type", "bucket"})
+	S3PutStageHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "put_stage_seconds",
+			Help:      "Bucketed histogram of the time one s3 object write spends in each stage: body_read waits on the request body, assign on volume assigns, storage on volume assigns and chunk uploads (the chunked upload apart from body reads), metadata from the uploaded chunks to the committed entry.",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
+		}, []string{"operation", "stage"})
 	S3InFlightRequestsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -653,6 +897,79 @@ var (
 			Help:      "Number of objects uploaded in each bucket.",
 		}, []string{"bucket"})
 
+	S3NotificationRecordsCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_records_total",
+			Help:      "Bucket event records per target, counted once when acked by the broker or dropped.",
+		}, []string{"target", "result"})
+
+	S3NotificationRecordsLateCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_records_late_total",
+			Help:      "Bucket event records per target still neither acked nor dropped when their request answered.",
+		}, []string{"target"})
+
+	S3NotificationQueueDepthGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_queue_depth",
+			Help:      "Bucket event records waiting to reach a target's topic.",
+		}, []string{"target"})
+
+	S3NotificationPublishWaitHistogram = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_publish_wait_seconds",
+			Help:      "Time a request waited for its bucket event records to be acked.",
+			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 12),
+		})
+
+	S3NotificationDeliveredCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_delivered_records_total",
+			Help:      "Bucket event records a forwarder delivered to its target.",
+		}, []string{"target"})
+
+	S3NotificationSendRetriesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_send_retries_total",
+			Help:      "Sends to a target that failed and are retried.",
+		}, []string{"target"})
+
+	S3NotificationRetentionGapCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_retention_gap_records_total",
+			Help:      "Bucket event records retention removed from a target's topic before they were delivered.",
+		}, []string{"target"})
+
+	S3NotificationSkippedCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_skipped_records_total",
+			Help:      "Bucket event records a forwarder skipped because they cannot be decoded or rendered.",
+		}, []string{"target", "reason"})
+
+	S3NotificationLagGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3,
+			Name:      "notification_lag_records",
+			Help:      "Undelivered bucket event records the gateway forwarding a target can see: current ranges, ranges held back behind an older generation, and sealed retired ranges; an old range still being sealed after a repartition is not counted.",
+		}, []string{"target"})
+
 	S3BucketSizeBytesGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -700,6 +1017,14 @@ var (
 			Name:      "cache_read_total",
 			Help:      "Remote-mount object read attempts by source, bucket and cache result. A cold object retried before caching completes records a miss per attempt; paths outside the buckets folder use bucket \"_other\".",
 		}, []string{"source", "bucket", "result"})
+
+	RemoteCacheEvictedCounter = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemRemote,
+			Name:      "cache_evicted_total",
+			Help:      "Remote-mounted objects whose local chunks were evicted under disk pressure.",
+		})
 
 	UploadErrorCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -814,6 +1139,18 @@ var (
 			Help:      "Per-shard timestamp (UnixNano) of the most recent successful walker fire. 0 means the shard hasn't completed a walk yet.",
 		}, []string{"shard"})
 
+	// S3LifecycleDailyRunLastFullPassTimestampSeconds is when the last
+	// lifecycle pass that covered every shard and every lifecycle policy
+	// without an error finished. Partial, failed and cancelled passes leave
+	// it alone, unlike the per-shard cursor and walk gauges.
+	S3LifecycleDailyRunLastFullPassTimestampSeconds = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemS3Lifecycle,
+			Name:      "daily_run_last_full_pass_timestamp_seconds",
+			Help:      "Unix time the last fully successful lifecycle pass finished. 0 means none is known yet.",
+		})
+
 	AdminMaintenanceTasksByStatus = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: Namespace,
@@ -895,6 +1232,8 @@ func init() {
 	Gather.MustRegister(MasterClientConnectCounter)
 	Gather.MustRegister(MasterRaftIsleader)
 	Gather.MustRegister(MasterAdminLock)
+	Gather.MustRegister(MasterVolumeGrowthFrozen)
+	Gather.MustRegister(MasterDuplicateVolumeIds)
 	Gather.MustRegister(MasterReceivedHeartbeatCounter)
 	Gather.MustRegister(MasterLeaderChangeCounter)
 	Gather.MustRegister(MasterReplicaPlacementMismatch)
@@ -907,15 +1246,33 @@ func init() {
 	Gather.MustRegister(FilerHandlerCounter)
 	Gather.MustRegister(FilerRequestHistogram)
 	Gather.MustRegister(FilerInFlightRequestsGauge)
+	Gather.MustRegister(FilerGrpcRequestCounter)
+	Gather.MustRegister(FilerGrpcRequestHistogram)
 	Gather.MustRegister(FilerInFlightUploadBytesGauge)
 	Gather.MustRegister(FilerInFlightUploadCountGauge)
 	Gather.MustRegister(FilerStoreCounter)
 	Gather.MustRegister(FilerStoreHistogram)
+	Gather.MustRegister(FilerRemoteDeletionTombstones)
+	Gather.MustRegister(FilerRemoteDeletionTombstonesFull)
 	Gather.MustRegister(FilerSyncOffsetGauge)
+	Gather.MustRegister(FilerSyncEventsReceivedCounter)
+	Gather.MustRegister(FilerSyncEventsProcessedCounter)
+	Gather.MustRegister(FilerSyncEventsFailedCounter)
+	Gather.MustRegister(FilerSyncInFlightJobsGauge)
+	Gather.MustRegister(FilerSyncLagSecondsGauge)
+	Gather.MustRegister(FilerSyncReceivedBytesCounter)
+	Gather.MustRegister(FilerSyncProcessedBytesCounter)
+	Gather.MustRegister(FilerSyncFailedBytesCounter)
+	Gather.MustRegister(FilerSyncInFlightBytesGauge)
 	Gather.MustRegister(FilerServerLastSendTsOfSubscribeGauge)
 	Gather.MustRegister(FilerSubscribeGapStalledGauge)
 	Gather.MustRegister(FilerSubscribeUnprovenGapCrossings)
 	Gather.MustRegister(FilerSubscribeWatermarkHolds)
+	Gather.MustRegister(FilerSubscribeDeliveryLagSeconds)
+	Gather.MustRegister(FilerSubscribeHoldSeconds)
+	Gather.MustRegister(FilerSubscribeResumeFromDisk)
+	Gather.MustRegister(FilerMetaDeliveryClaimAgeSeconds)
+	Gather.MustRegister(FilerMetaPeerLowWatermarkAgeSeconds)
 	Gather.MustRegister(FilerMetaAggregatorReplayFailures)
 	Gather.MustRegister(FilerObjectSizeBytesHistogram)
 	Gather.MustRegister(collectors.NewGoCollector())
@@ -929,12 +1286,16 @@ func init() {
 	Gather.MustRegister(VolumeServerVacuumingCompactCounter)
 	Gather.MustRegister(VolumeServerVacuumingCommitCounter)
 	Gather.MustRegister(VolumeServerVacuumingHistogram)
+	Gather.MustRegister(VolumeServerVacuumingDroppedNeedlesCounter)
 	Gather.MustRegister(VolumeServerVolumeGauge)
 	Gather.MustRegister(VolumeServerMaxVolumeCounter)
 	Gather.MustRegister(VolumeServerReadOnlyVolumeGauge)
+	Gather.MustRegister(VolumeServerEcShardDiskMismatchGauge)
 	Gather.MustRegister(VolumeServerDiskSizeGauge)
 	Gather.MustRegister(VolumeServerResourceGauge)
 	Gather.MustRegister(VolumeServerDiskErrorGauge)
+	Gather.MustRegister(VolumeServerStorageIoErrorCounter)
+	Gather.MustRegister(VolumeServerIoQuarantineGauge)
 	Gather.MustRegister(VolumeServerConcurrentDownloadLimit)
 	Gather.MustRegister(VolumeServerConcurrentUploadLimit)
 	Gather.MustRegister(VolumeServerInFlightDownloadSize)
@@ -952,20 +1313,34 @@ func init() {
 	Gather.MustRegister(VolumeServerReplicationFailures)
 	Gather.MustRegister(VolumeServerECRebuildHistogram)
 	Gather.MustRegister(VolumeServerECRebuildCounter)
+	Gather.MustRegister(VolumeServerECReconstructedIntervalCounter)
+	Gather.MustRegister(VolumeServerEcShardCopyFailures)
 	Gather.MustRegister(MasterUnderReplicatedVolumes)
+	Gather.MustRegister(MasterWritableVolumesPerDisk)
 	Gather.MustRegister(MasterVolumeCreationCounter)
 
 	Gather.MustRegister(S3RequestCounter)
+	Gather.MustRegister(S3ReadAbortedCounter)
 	Gather.MustRegister(S3HandlerCounter)
 	Gather.MustRegister(S3RequestHistogram)
 	Gather.MustRegister(S3InFlightRequestsGauge)
 	Gather.MustRegister(S3InFlightUploadBytesGauge)
 	Gather.MustRegister(S3InFlightUploadCountGauge)
 	Gather.MustRegister(S3TimeToFirstByteHistogram)
+	Gather.MustRegister(S3PutStageHistogram)
 	Gather.MustRegister(S3BucketTrafficReceivedBytesCounter)
 	Gather.MustRegister(S3BucketTrafficSentBytesCounter)
 	Gather.MustRegister(S3DeletedObjectsCounter)
 	Gather.MustRegister(S3UploadedObjectsCounter)
+	Gather.MustRegister(S3NotificationRecordsCounter)
+	Gather.MustRegister(S3NotificationRecordsLateCounter)
+	Gather.MustRegister(S3NotificationQueueDepthGauge)
+	Gather.MustRegister(S3NotificationPublishWaitHistogram)
+	Gather.MustRegister(S3NotificationDeliveredCounter)
+	Gather.MustRegister(S3NotificationSendRetriesCounter)
+	Gather.MustRegister(S3NotificationRetentionGapCounter)
+	Gather.MustRegister(S3NotificationSkippedCounter)
+	Gather.MustRegister(S3NotificationLagGauge)
 	Gather.MustRegister(S3BucketSizeBytesGauge)
 	Gather.MustRegister(S3BucketPhysicalSizeBytesGauge)
 	Gather.MustRegister(S3BucketObjectCountGauge)
@@ -973,6 +1348,7 @@ func init() {
 	Gather.MustRegister(S3BucketReadOnlyGauge)
 
 	Gather.MustRegister(RemoteCacheReadCounter)
+	Gather.MustRegister(RemoteCacheEvictedCounter)
 
 	Gather.MustRegister(S3LifecycleDispatchCounter)
 	Gather.MustRegister(S3LifecycleScheduleDepthGauge)
@@ -984,6 +1360,7 @@ func init() {
 	Gather.MustRegister(S3LifecycleDailyRunShardDurationSeconds)
 	Gather.MustRegister(S3LifecycleDailyRunEventsScanned)
 	Gather.MustRegister(S3LifecycleDailyRunLastWalkedNs)
+	Gather.MustRegister(S3LifecycleDailyRunLastFullPassTimestampSeconds)
 
 	Gather.MustRegister(UploadErrorCounter)
 
@@ -1069,6 +1446,7 @@ func DeleteBucketMetrics(bucket string) {
 
 	labels := prometheus.Labels{"bucket": bucket}
 	c := S3RequestCounter.DeletePartialMatch(labels)
+	c += S3ReadAbortedCounter.DeletePartialMatch(labels)
 	c += S3RequestHistogram.DeletePartialMatch(labels)
 	c += S3TimeToFirstByteHistogram.DeletePartialMatch(labels)
 	c += S3BucketTrafficReceivedBytesCounter.DeletePartialMatch(labels)
@@ -1094,6 +1472,7 @@ func DeleteCollectionMetrics(collection string) {
 	c += MasterVolumeLayoutWritable.DeletePartialMatch(labels)
 	c += MasterVolumeLayoutCrowded.DeletePartialMatch(labels)
 	c += MasterUnderReplicatedVolumes.DeletePartialMatch(labels)
+	c += MasterWritableVolumesPerDisk.DeletePartialMatch(labels)
 	c += VolumeServerDiskSizeGauge.DeletePartialMatch(labels)
 	c += VolumeServerVolumeGauge.DeletePartialMatch(labels)
 	c += VolumeServerReadOnlyVolumeGauge.DeletePartialMatch(labels)
@@ -1158,6 +1537,15 @@ func UpdateBucketSizeMetrics(bucket string, logicalSize, physicalSize float64, o
 	S3BucketPhysicalSizeBytesGauge.WithLabelValues(bucket).Set(physicalSize)
 	S3BucketObjectCountGauge.WithLabelValues(bucket).Set(objectCount)
 	RecordBucketActiveTime(bucket)
+}
+
+// ResetBucketSizeMetrics drops the size, object count, quota and read-only series of every bucket.
+func ResetBucketSizeMetrics() {
+	S3BucketSizeBytesGauge.Reset()
+	S3BucketPhysicalSizeBytesGauge.Reset()
+	S3BucketObjectCountGauge.Reset()
+	S3BucketQuotaBytesGauge.Reset()
+	S3BucketReadOnlyGauge.Reset()
 }
 
 // UpdateBucketQuotaMetrics updates the per-bucket quota gauges. A non-positive

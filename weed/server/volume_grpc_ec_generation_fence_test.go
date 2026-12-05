@@ -6,6 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -149,6 +154,92 @@ func TestUnmountEcShardsFencedByGeneration(t *testing.T) {
 	require.False(t, mountedEcShardIds(t, vs, vid)[1], "a strictly-older generation shard must be unmounted")
 }
 
+// TestTeardownRemovesStagedGenerations pins that a full teardown wipes the
+// 2PC-staged <base>.*.v<N> files together with the canonical ones: they are
+// invisible to EC bookkeeping, so anything left behind leaks forever.
+func TestTeardownRemovesStagedGenerations(t *testing.T) {
+	const collection = "ec-gen-leak"
+	vid := needle.VolumeId(57)
+	dir := t.TempDir()
+	vs := &VolumeServer{store: buildEcStoreWithGeneration(t, dir, collection, vid, 100, []erasure_coding.ShardId{0, 1})}
+
+	base := erasure_coding.EcShardFileName(collection, dir, int(vid))
+	for _, name := range []string{
+		base + ".ec00.v3", base + ".ec01.v3", base + ".ecx.v3", base + ".vif.v3", base + ".ecsum.v3",
+	} {
+		require.NoError(t, os.WriteFile(name, []byte("staged"), 0o644))
+	}
+
+	_, err := vs.VolumeEcShardsDelete(context.Background(), &volume_server_pb.VolumeEcShardsDeleteRequest{
+		VolumeId:     uint32(vid),
+		Collection:   collection,
+		FullTeardown: true,
+		EncodeTsNs:   200,
+	})
+	require.NoError(t, err)
+	left, err := filepath.Glob(base + "*")
+	require.NoError(t, err)
+	require.Empty(t, left, "teardown must leave no EC files, staged generations included: %v", left)
+}
+
+// TestDeleteGenerationsOlderThan covers the post-commit cleanup: staged
+// generations below the threshold are removed while the committed generation
+// and the live canonical files stay untouched.
+func TestDeleteGenerationsOlderThan(t *testing.T) {
+	const collection = "ec-gen-gc"
+	vid := needle.VolumeId(58)
+	dir := t.TempDir()
+	vs := &VolumeServer{store: buildEcStoreWithGeneration(t, dir, collection, vid, 100, []erasure_coding.ShardId{0, 1})}
+
+	base := erasure_coding.EcShardFileName(collection, dir, int(vid))
+	stale := []string{base + ".ec00.v3", base + ".ecx.v3", base + ".vif.v3"}
+	fresh := []string{base + ".ec00.v7", base + ".vif.v7"}
+	for _, name := range append(stale, fresh...) {
+		require.NoError(t, os.WriteFile(name, []byte("staged"), 0o644))
+	}
+
+	_, err := vs.VolumeEcShardsDelete(context.Background(), &volume_server_pb.VolumeEcShardsDeleteRequest{
+		VolumeId:                   uint32(vid),
+		Collection:                 collection,
+		DeleteGenerationsOlderThan: 5,
+	})
+	require.NoError(t, err)
+	for _, name := range stale {
+		require.False(t, util.FileExists(name), "%s must be removed", name)
+	}
+	for _, name := range fresh {
+		require.True(t, util.FileExists(name), "%s must be preserved", name)
+	}
+	require.True(t, util.FileExists(base+".ec00"), "canonical shards must be preserved")
+	require.True(t, util.FileExists(base+".ecx"))
+	require.True(t, util.FileExists(base+".vif"))
+	require.True(t, mountedEcShardIds(t, vs, vid)[0], "mounted shards must stay mounted")
+}
+
+// TestShardDeleteRemovesStagedGenerations pins that deleting a shard removes
+// its staged generations too: a shard evicted off a disk leaves nothing.
+func TestShardDeleteRemovesStagedGenerations(t *testing.T) {
+	const collection = "ec-shard-gen"
+	vid := needle.VolumeId(59)
+	dir := t.TempDir()
+	vs := &VolumeServer{store: buildEcStoreWithGeneration(t, dir, collection, vid, 100, []erasure_coding.ShardId{0, 5})}
+
+	base := erasure_coding.EcShardFileName(collection, dir, int(vid))
+	require.NoError(t, os.WriteFile(base+".ec05.v2", []byte("staged"), 0o644))
+	require.NoError(t, vs.store.UnmountEcShards(vid, 5, 0))
+
+	_, err := vs.VolumeEcShardsDelete(context.Background(), &volume_server_pb.VolumeEcShardsDeleteRequest{
+		VolumeId:   uint32(vid),
+		Collection: collection,
+		ShardIds:   []uint32{5},
+	})
+	require.NoError(t, err)
+	require.False(t, util.FileExists(base+".ec05"))
+	require.False(t, util.FileExists(base+".ec05.v2"))
+	require.True(t, util.FileExists(base+".ec00"), "sibling shards must be preserved")
+	require.True(t, util.FileExists(base+".ecx"), "index must survive while shards remain")
+}
+
 // TestReadEcGenerationTsNs covers the per-disk .vif generation read used by the
 // fenced teardown: a present .vif yields its generation (or 0 when it has no EC
 // config), and a missing .vif is reported unreadable (preserved, fail-safe).
@@ -182,4 +273,133 @@ func TestReadEcGenerationTsNs(t *testing.T) {
 	genC, readableC := readEcGenerationTsNs(corrupt, corrupt)
 	require.True(t, readableC)
 	require.Equal(t, int64(0), genC)
+}
+
+func TestVolumeEcShardsInfoReportsEncodeRun(t *testing.T) {
+	vid := needle.VolumeId(57)
+	store := buildEcStoreWithGeneration(t, t.TempDir(), "ec-info-run", vid, 4242, []erasure_coding.ShardId{0})
+	vs := &VolumeServer{store: store}
+	resp, err := vs.VolumeEcShardsInfo(context.Background(), &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: uint32(vid)})
+	require.NoError(t, err)
+	require.Equal(t, int64(4242), resp.GetEcShardConfig().GetEncodeTsNs())
+}
+
+func TestVolumeEcShardsInfoReportsMixedLocalRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		runB    int64
+		wantRun int64
+	}{
+		{"same run on both disks", 1000, 1000},
+		{"different runs", 500, erasure_coding.MixedEncodeRuns},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diskA, diskB := t.TempDir(), t.TempDir()
+			store := newMultiDiskEcScrubStore(t, diskA, diskB)
+			const vid = needle.VolumeId(902)
+			seedEcShardOnDisk(t, store, vid, "mixed", diskA, 0, 1000, 10, 4, 0)
+			seedEcShardOnDisk(t, store, vid, "mixed", diskB, 1, tc.runB, 10, 4, 0)
+
+			vs := &VolumeServer{store: store}
+			resp, err := vs.VolumeEcShardsInfo(context.Background(), &volume_server_pb.VolumeEcShardsInfoRequest{VolumeId: uint32(vid)})
+			require.NoError(t, err)
+			require.Len(t, resp.GetEcShardInfos(), 2)
+			require.Equal(t, tc.wantRun, resp.GetEcShardConfig().GetEncodeTsNs())
+
+			var bits erasure_coding.ShardBits
+			for _, s := range resp.GetEcShardInfos() {
+				bits = bits.Set(erasure_coding.ShardId(s.ShardId))
+			}
+			err = erasure_coding.RequireAgreedEncodeRun(uint32(vid), map[string]erasure_coding.ServerShardInventory{
+				"local": {Bits: bits, EncodeTsNs: resp.GetEcShardConfig().GetEncodeTsNs()},
+				"peer":  {Bits: erasure_coding.ShardBits(0).Set(2), EncodeTsNs: 1000},
+			})
+			require.Equal(t, tc.wantRun == erasure_coding.MixedEncodeRuns, err != nil, "agreement error: %v", err)
+		})
+	}
+}
+
+func TestVolumeEcShardsCopyRefusesOtherEncodeRun(t *testing.T) {
+	const collection = "ec-copy-run"
+	vid := needle.VolumeId(58)
+	for _, tc := range []struct {
+		name    string
+		srcRun  int64
+		copyVif bool
+		wantErr bool
+	}{
+		{"same run", 1000, true, false},
+		{"other run", 2000, true, true},
+		{"other run without .vif", 2000, false, true},
+		{"unreported run", 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := buildEcStoreWithGeneration(t, filepath.Join(t.TempDir(), "src"), collection, vid, tc.srcRun, []erasure_coding.ShardId{0})
+			source := serveEcCopySource(t, &VolumeServer{store: src})
+			dstDir := filepath.Join(t.TempDir(), "dst")
+			receiver := &VolumeServer{
+				store:                         buildEcStoreWithGeneration(t, dstDir, collection, vid, 1000, []erasure_coding.ShardId{5}),
+				grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
+				AllowUntrustedRemoteEndpoints: true,
+			}
+			before := listDir(t, dstDir)
+
+			_, err := receiver.VolumeEcShardsCopy(context.Background(), &volume_server_pb.VolumeEcShardsCopyRequest{
+				VolumeId:       uint32(vid),
+				Collection:     collection,
+				ShardIds:       []uint32{0},
+				CopyEcxFile:    true,
+				CopyEcjFile:    true,
+				CopyVifFile:    tc.copyVif,
+				SourceDataNode: source,
+			})
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+			require.Equal(t, before, listDir(t, dstDir))
+			gen, _ := readEcGenerationTsNs(erasure_coding.EcShardFileName(collection, dstDir, int(vid)), "")
+			require.Equal(t, int64(1000), gen)
+		})
+	}
+}
+
+func TestCopyFileRefusesSourceWithMixedLocalRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		runB    int64
+		wantErr bool
+	}{
+		{"same run on both disks", 1000, false},
+		{"different runs", 500, true},
+		{"unreported run", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diskA, diskB := t.TempDir(), t.TempDir()
+			src := newMultiDiskEcScrubStore(t, diskA, diskB)
+			const vid = needle.VolumeId(903)
+			seedEcShardOnDisk(t, src, vid, "mixed-src", diskA, 0, 1000, 10, 4, 0)
+			seedEcShardOnDisk(t, src, vid, "mixed-src", diskB, 1, tc.runB, 10, 4, 0)
+			source := serveEcCopySource(t, &VolumeServer{store: src})
+
+			dstDir := t.TempDir()
+			receiver := newEcCopyReceiver(t, dstDir)
+			before := listDir(t, dstDir)
+			_, err := receiver.VolumeEcShardsCopy(context.Background(), &volume_server_pb.VolumeEcShardsCopyRequest{
+				VolumeId:       uint32(vid),
+				Collection:     "mixed-src",
+				ShardIds:       []uint32{0},
+				CopyEcxFile:    true,
+				CopyVifFile:    true,
+				SourceDataNode: source,
+			})
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "holds encode runs")
+			require.Equal(t, before, listDir(t, dstDir))
+		})
+	}
 }

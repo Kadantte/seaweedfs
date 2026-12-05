@@ -3,6 +3,7 @@ package iceberg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -32,9 +33,14 @@ type deleteRewriteGroup struct {
 	TotalSize      int64
 }
 
+// positionDeleteRow is the Iceberg position-delete schema: the spec reserves
+// field ids 2147483546 (file_path) and 2147483545 (pos). file_path is
+// dictionary-encoded: PyArrow cannot decode parquet-go's default
+// DELTA_LENGTH_BYTE_ARRAY into the dictionary PyIceberg asks for, and the
+// column repeats one data file's path anyway.
 type positionDeleteRow struct {
-	FilePath string `parquet:"file_path"`
-	Pos      int64  `parquet:"pos"`
+	FilePath string `parquet:"file_path,dict,id(2147483546)"`
+	Pos      int64  `parquet:"pos,id(2147483545)"`
 }
 
 func hasEligibleDeleteRewrite(
@@ -46,7 +52,7 @@ func hasEligibleDeleteRewrite(
 	meta table.Metadata,
 	predicate *partitionPredicate,
 ) (bool, error) {
-	groups, _, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests)
+	groups, _, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests, specByID(meta), meta.CurrentSchema())
 	if err != nil {
 		return false, err
 	}
@@ -76,6 +82,8 @@ func collectDeleteRewriteGroups(
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, dataPath string,
 	manifests []iceberg.ManifestFile,
+	specs map[int]iceberg.PartitionSpec,
+	schema *iceberg.Schema,
 ) (map[string]*deleteRewriteGroup, []iceberg.ManifestEntry, error) {
 	groups := make(map[string]*deleteRewriteGroup)
 	var allPositionEntries []iceberg.ManifestEntry
@@ -89,7 +97,7 @@ func collectDeleteRewriteGroups(
 		if err != nil {
 			return nil, nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), err)
 		}
-		entries, err := iceberg.ReadManifest(mf, bytes.NewReader(manifestData), true)
+		entries, err := s3tables.ReadManifest(mf, manifestData, true, specs, schema)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), err)
 		}
@@ -100,6 +108,9 @@ func collectDeleteRewriteGroups(
 			}
 
 			allPositionEntries = append(allPositionEntries, entry)
+			if isPuffin(entry.DataFile()) {
+				continue
+			}
 
 			fileDeletes, err := readPositionDeleteFile(ctx, filerClient, bucketName, dataPath, entry.DataFile().FilePath())
 			if err != nil {
@@ -206,46 +217,35 @@ func writeManifestWithContent(
 	content iceberg.ManifestContent,
 ) (iceberg.ManifestFile, []byte, error) {
 	var manifestBuf bytes.Buffer
-	mf, err := iceberg.WriteManifest(filename, &manifestBuf, version, spec, schema, snapshotID, entries)
+	w, err := iceberg.NewManifestWriter(version, &manifestBuf, spec, schema, snapshotID,
+		iceberg.WithManifestWriterContent(content))
 	if err != nil {
 		return nil, nil, err
 	}
-
-	manifestBytes := manifestBuf.Bytes()
-	if content == iceberg.ManifestContentDeletes {
-		manifestBytes, err = patchManifestContentBytesToDeletes(manifestBytes)
-		if err != nil {
-			return nil, nil, err
+	for _, entry := range entries {
+		var addErr error
+		switch entry.Status() {
+		case iceberg.EntryStatusADDED:
+			addErr = w.Add(entry)
+		case iceberg.EntryStatusEXISTING:
+			addErr = w.Existing(entry)
+		case iceberg.EntryStatusDELETED:
+			addErr = w.Delete(entry)
+		default:
+			addErr = fmt.Errorf("unexpected manifest entry status: %v", entry.Status())
+		}
+		if addErr != nil {
+			return nil, nil, addErr
 		}
 	}
-
-	rebuilt := iceberg.NewManifestFile(version, filename, int64(len(manifestBytes)), int32(spec.ID()), snapshotID).
-		Content(content).
-		AddedFiles(mf.AddedDataFiles()).
-		ExistingFiles(mf.ExistingDataFiles()).
-		DeletedFiles(mf.DeletedDataFiles()).
-		AddedRows(mf.AddedRows()).
-		ExistingRows(mf.ExistingRows()).
-		DeletedRows(mf.DeletedRows()).
-		Partitions(mf.Partitions()).
-		Build()
-	return rebuilt, manifestBytes, nil
-}
-
-func patchManifestContentBytesToDeletes(manifestBytes []byte) ([]byte, error) {
-	old := append([]byte{0x0e}, []byte("content")...)
-	old = append(old, 0x08)
-	old = append(old, []byte("data")...)
-
-	new := append([]byte{0x0e}, []byte("content")...)
-	new = append(new, 0x0e)
-	new = append(new, []byte("deletes")...)
-
-	result := bytes.Replace(manifestBytes, old, new, 1)
-	if bytes.Equal(result, manifestBytes) {
-		return nil, fmt.Errorf("delete manifest content patch failed")
+	if err := w.Close(); err != nil {
+		return nil, nil, err
 	}
-	return result, nil
+	mf, err := w.ToManifestFile(filename, int64(manifestBuf.Len()))
+	if err != nil {
+		return nil, nil, err
+	}
+	return mf, manifestBuf.Bytes(), nil
 }
 
 func writePositionDeleteFile(rows []positionDeleteRow) ([]byte, error) {
@@ -261,6 +261,8 @@ func writePositionDeleteFile(rows []positionDeleteRow) ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
+const skipDeleteRewriteV3 = "rewrite_position_delete_files skipped: position-delete files must not be added to a format-version 3 table"
 
 func (h *Handler) rewritePositionDeleteFiles(
 	ctx context.Context,
@@ -279,6 +281,13 @@ func (h *Handler) rewritePositionDeleteFiles(
 	if currentSnap == nil || currentSnap.ManifestList == "" {
 		return "no current snapshot", nil, nil
 	}
+	// The spec forbids adding position-delete files to a v3 table ("Position
+	// delete files must not be added to v3 tables"; v3 writes deletion
+	// vectors), and this rewrite adds new ones. Compaction still applies and
+	// removes existing position deletes.
+	if hasRowLineage(meta.Version()) {
+		return skipDeleteRewriteV3, nil, nil
+	}
 
 	manifestListData, err := loadFileByIcebergPath(ctx, filerClient, bucketName, dataPath, currentSnap.ManifestList)
 	if err != nil {
@@ -288,6 +297,9 @@ func (h *Handler) rewritePositionDeleteFiles(
 	if err != nil {
 		return "", nil, fmt.Errorf("parse manifest list: %w", err)
 	}
+
+	specs := specByID(meta)
+	schema := meta.CurrentSchema()
 
 	var dataManifests []iceberg.ManifestFile
 	var allEqualityEntries []iceberg.ManifestEntry
@@ -300,7 +312,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 			if readErr != nil {
 				return "", nil, fmt.Errorf("read delete manifest %s: %w", mf.FilePath(), readErr)
 			}
-			entries, parseErr := iceberg.ReadManifest(mf, bytes.NewReader(manifestData), true)
+			entries, parseErr := s3tables.ReadManifest(mf, manifestData, true, specs, schema)
 			if parseErr != nil {
 				return "", nil, fmt.Errorf("parse delete manifest %s: %w", mf.FilePath(), parseErr)
 			}
@@ -312,7 +324,7 @@ func (h *Handler) rewritePositionDeleteFiles(
 		}
 	}
 
-	groupMap, allPositionEntries, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests)
+	groupMap, allPositionEntries, err := collectDeleteRewriteGroups(ctx, filerClient, bucketName, dataPath, manifests, specs, schema)
 	if err != nil {
 		return "", nil, err
 	}
@@ -324,9 +336,9 @@ func (h *Handler) rewritePositionDeleteFiles(
 		dir, fileName string
 	}
 	var writtenArtifacts []artifact
-	committed := false
+	keepArtifacts := false
 	defer func() {
-		if committed || len(writtenArtifacts) == 0 {
+		if keepArtifacts || len(writtenArtifacts) == 0 {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -542,8 +554,10 @@ func (h *Handler) rewritePositionDeleteFiles(
 		allManifests = append(allManifests, mf)
 	}
 
+	firstRowID := rowLineageFirstRowID(meta)
 	var manifestListBuf bytes.Buffer
-	if err := iceberg.WriteManifestList(version, &manifestListBuf, newSnapID, &snapshotID, &seqNum, 0, allManifests); err != nil {
+	addedRows, err := writeManifestList(version, &manifestListBuf, newSnapID, &snapshotID, &seqNum, firstRowID, allManifests)
+	if err != nil {
 		return "", nil, fmt.Errorf("write delete manifest list: %w", err)
 	}
 	manifestListName := fmt.Sprintf("snap-%d-%s.avro", newSnapID, artifactSuffix)
@@ -554,9 +568,9 @@ func (h *Handler) rewritePositionDeleteFiles(
 
 	manifestListLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", manifestListName)
 	err = h.commitWithRetry(ctx, filerClient, bucketName, tablePath, state.MetadataFileName, config, func(currentMeta table.Metadata, builder *table.MetadataBuilder) error {
-		cs := currentMeta.CurrentSnapshot()
-		if cs == nil || cs.SnapshotID != snapshotID {
-			return errStalePlan
+		cs, err := checkCommitPlan(currentMeta, snapshotID, version, firstRowID)
+		if err != nil {
+			return err
 		}
 		newSnapshot := &table.Snapshot{
 			SnapshotID:       newSnapID,
@@ -575,16 +589,19 @@ func (h *Handler) rewritePositionDeleteFiles(
 				return &id
 			}(),
 		}
+		setRowLineage(newSnapshot, version, firstRowID, addedRows)
 		if err := builder.AddSnapshot(newSnapshot); err != nil {
 			return err
 		}
 		return builder.SetSnapshotRef(table.MainBranch, newSnapID, table.BranchRef)
 	})
 	if err != nil {
+		// a commit that may have landed references what was written, so orphan removal decides
+		keepArtifacts = errors.Is(err, errCommitOutcomeUnknown)
 		return "", nil, fmt.Errorf("commit delete rewrite: %w", err)
 	}
 
-	committed = true
+	keepArtifacts = true
 	metrics := map[string]int64{
 		MetricDeleteFilesRewritten: deleteFilesRewritten,
 		MetricDeleteFilesWritten:   deleteFilesWritten,

@@ -205,3 +205,102 @@ func TestFilerStoreWrapperRollbackSucceedsWithCancelledContext(t *testing.T) {
 	assert.NoError(t, wrapper.RollbackTransaction(cancelledCtx()))
 	assert.NoError(t, wrapper.RollbackTransaction(expiredCtx()))
 }
+
+type noPrefixListStore struct {
+	*stubFilerStore
+}
+
+func (s *noPrefixListStore) ListDirectoryPrefixedEntries(context.Context, util.FullPath, string, bool, int64, string, ListEachEntryFunc) (string, error) {
+	return "", ErrUnsupportedListDirectoryPrefixed
+}
+
+// The wrapper fallback must return the last delivered name as the cursor, not
+// the end of the raw page, and must keep paging while prefix matches can still
+// follow the raw cursor.
+func TestPrefixFilterEntriesCursorStaysAtLastDelivered(t *testing.T) {
+	store := &noPrefixListStore{newStubFilerStore()}
+	wrapper := NewFilerStoreWrapper(store)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b1", "b2", "b3", "b4"} {
+		require.NoError(t, store.InsertEntry(ctx, &Entry{FullPath: util.FullPath("/d/" + name)}))
+	}
+
+	var delivered []string
+	lastFileName, err := wrapper.ListDirectoryPrefixedEntries(ctx, util.FullPath("/d"), "", false, 2, "b", func(entry *Entry) (bool, error) {
+		delivered = append(delivered, entry.Name())
+		return true, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b1", "b2"}, delivered)
+	assert.Equal(t, "b2", lastFileName)
+
+	delivered = delivered[:0]
+	lastFileName, err = wrapper.ListDirectoryPrefixedEntries(ctx, util.FullPath("/d"), lastFileName, false, 10, "b", func(entry *Entry) (bool, error) {
+		delivered = append(delivered, entry.Name())
+		return true, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b3", "b4"}, delivered)
+	assert.Equal(t, "b4", lastFileName)
+}
+
+type unorderedPrefixListStore struct {
+	noPrefixListStore
+	nextName map[string]string // next entry in store order for each cursor
+	scans    int
+}
+
+func (*unorderedPrefixListStore) ListsUnordered() bool { return true }
+
+func (s *unorderedPrefixListStore) ListDirectoryEntries(_ context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, each ListEachEntryFunc) (string, error) {
+	s.scans++
+	name := s.nextName[startFileName]
+	if includeStartFile && startFileName != "" {
+		name = startFileName
+	}
+	var last string
+	for name != "" && limit > 0 {
+		more, err := each(&Entry{FullPath: dirPath.Child(name)})
+		if err != nil {
+			return last, err
+		}
+		last = name
+		if !more {
+			break
+		}
+		name = s.nextName[name]
+		limit--
+	}
+	return last, nil
+}
+
+func TestPrefixFilterEntriesOnUnorderedStore(t *testing.T) {
+	// Elasticsearch lists these names in descending order of their /d path hashes.
+	store := &unorderedPrefixListStore{
+		noPrefixListStore: noPrefixListStore{newStubFilerStore()},
+		nextName: map[string]string{
+			"":        "omega",
+			"omega":   "apricot",
+			"apricot": "zeta",
+			"zeta":    "alpha",
+			"alpha":   "cedar",
+		},
+	}
+	wrapper := NewFilerStoreWrapper(newStubFilerStore())
+	wrapper.AddPathSpecificStore("/es/", "elastic", store)
+
+	var cursor string
+	var delivered []string
+	for _, want := range []string{"apricot", "alpha", ""} {
+		last, err := wrapper.ListDirectoryPrefixedEntries(context.Background(), "/es/d", cursor, false, 1, "a", func(entry *Entry) (bool, error) {
+			delivered = append(delivered, entry.Name())
+			return true, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, want, last, "listing after %q", cursor)
+		cursor = last
+	}
+	require.Equal(t, []string{"apricot", "alpha"}, delivered)
+	// One raw page per call, plus the empty page that ends the listing.
+	require.Equal(t, 4, store.scans)
+}

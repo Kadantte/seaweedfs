@@ -30,9 +30,27 @@ const ownedByMounter = ^uint32(0)
 const windowsCacheTimeout = time.Second
 
 func RunMount(option *MountOptions, umask os.FileMode) bool {
+	if err := configureMountMemory(option); err != nil {
+		fmt.Println(err)
+		return false
+	}
+	cacheMinFree, parseErr := parseCacheMinFreeSpace(option)
+	if parseErr != nil {
+		fmt.Println(parseErr)
+		return false
+	}
+
 	chunkSizeLimitMB := *mountOptions.chunkSizeLimitMB
 	if chunkSizeLimitMB <= 0 {
 		fmt.Printf("Please specify a reasonable buffer size.\n")
+		return false
+	}
+	if *option.idmap {
+		fmt.Println("-idmap is only supported on Linux")
+		return false
+	}
+	if err := checkFilerTokenFile(option); err != nil {
+		fmt.Println(err)
 		return false
 	}
 
@@ -68,6 +86,9 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	if err != nil {
 		glog.Fatalf("Failed to listen on %s: %v", *option.localSocket, err)
 	}
+	removeMountSocket := mountSocketCleanup(*option.localSocket)
+	defer removeMountSocket()
+	grace.OnInterrupt(removeMountSocket)
 
 	uidGidMapper, err := meta_cache.NewUidGidMapper(*option.uidMap, *option.gidMap)
 	if err != nil {
@@ -93,6 +114,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		chunkSizeLimitMB: chunkSizeLimitMB,
 		cacheDirForRead:  cacheDirForRead,
 		cacheDirForWrite: cacheDirForWrite,
+		cacheMinFree:     cacheMinFree,
 		// WinFsp posts the cleanup and close that carry the flush after
 		// CloseHandle has already returned, so entry creation cannot wait
 		// for the flush the way it does when close(2) runs it synchronously.
@@ -104,7 +126,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	}
 
 	host := winfsp.New(seaweedFileSystem, winfsp.Options{
-		VolumeName:   volumeName(*option.filer, *option.filerMountRootPath),
+		VolumeName:   volumeName(*option.filer, *option.filerMountRootPath, dir, *option.volumeName),
 		Uid:          ownedByMounter,
 		Gid:          ownedByMounter,
 		CacheTimeout: windowsCacheTimeout,
@@ -118,12 +140,9 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	host.Notify(seaweedFileSystem)
 
 	grace.OnInterrupt(func() {
-		// The signal handler exits the process as soon as the hooks return, so
-		// anything still queued has to be flushed here rather than after Serve.
-		// WaitForAsyncFlush is idempotent, so the post-Serve call below is
-		// harmless if both run.
+		// The filesystem's own hook runs next and drains queued writeback
+		// flushes for at most 30 s, keeping the write cache if they are not done.
 		host.Unmount()
-		seaweedFileSystem.WaitForAsyncFlush()
 	})
 
 	serveMountGrpc(seaweedFileSystem, mountSocketListener)

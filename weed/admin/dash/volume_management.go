@@ -9,7 +9,9 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
 
 // GetClusterVolumes retrieves cluster volumes data with pagination, sorting, and filtering
@@ -399,6 +401,57 @@ func (s *AdminServer) GetVolumeDetails(volumeID uint32, server string) (*VolumeD
 	}, nil
 }
 
+// SetVolumeReadOnly changes the access mode of a single volume replica.
+func (s *AdminServer) SetVolumeReadOnly(ctx context.Context, volumeID uint32, server string, readOnly bool) error {
+	var address pb.ServerAddress
+	err := s.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
+		resp, err := client.VolumeList(ctx, &master_pb.VolumeListRequest{VolumeIds: []uint32{volumeID}})
+		if err != nil {
+			return err
+		}
+		address, err = volumeReplicaAddress(resp.GetTopologyInfo(), volumeID, server)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	return s.WithVolumeServerClient(address, func(client volume_server_pb.VolumeServerClient) error {
+		if readOnly {
+			_, err := client.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{
+				VolumeId: volumeID,
+				Persist:  true,
+			})
+			return err
+		}
+		_, err := client.VolumeMarkWritable(ctx, &volume_server_pb.VolumeMarkWritableRequest{VolumeId: volumeID})
+		return err
+	})
+}
+
+// Resolve the selected replica through the master rather than dialing a
+// user-supplied address. Node IDs can differ from their network addresses.
+func volumeReplicaAddress(topology *master_pb.TopologyInfo, volumeID uint32, server string) (pb.ServerAddress, error) {
+	for _, dc := range topology.GetDataCenterInfos() {
+		for _, rack := range dc.GetRackInfos() {
+			for _, node := range rack.GetDataNodeInfos() {
+				if node.GetId() != server {
+					continue
+				}
+				for _, disk := range node.GetDiskInfos() {
+					for _, volume := range disk.GetVolumeInfos() {
+						// Older masters may ignore the volume ID filter.
+						if volume.GetId() == volumeID {
+							return pb.NewServerAddressFromDataNode(node), nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("volume %d not found on server %s", volumeID, server)
+}
+
 // VacuumVolume performs a vacuum operation on a specific volume
 func (s *AdminServer) VacuumVolume(volumeID int, server string) error {
 	// Validate volumeID range before converting to uint32
@@ -425,6 +478,7 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 	publicUrls := s.fetchPublicUrlMap()
 
 	// Make only ONE VolumeList call and use it for both topology building AND EC shard processing
+	var dataNodes []*master_pb.DataNodeInfo
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
 		resp, err := pb.CollectVolumeList(context.Background(), client, &master_pb.VolumeListRequest{})
 		if err != nil {
@@ -445,6 +499,7 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 			for _, dc := range resp.TopologyInfo.DataCenterInfos {
 				for _, rack := range dc.RackInfos {
 					for _, node := range rack.DataNodeInfos {
+						dataNodes = append(dataNodes, node)
 						// Initialize volume server if not exists
 						if volumeServerMap[node.Id] == nil {
 							// Look up PublicUrl from master HTTP API
@@ -467,6 +522,7 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 								EcVolumes:      0,
 								EcShards:       0,
 								EcShardDetails: []VolumeServerEcInfo{},
+								LastHeartbeat:  dataNodeLastHeartbeat(node),
 							}
 						}
 						vs := volumeServerMap[node.Id]
@@ -479,33 +535,31 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 						// Process disk information
 						for _, diskInfo := range node.DiskInfos {
 							vs.MaxVolumes += int(diskInfo.MaxVolumeCount)
-							// Prefer the real physical disk capacity the volume server
-							// reports; the slot-based estimate overstates capacity when
-							// maxVolumeCount is configured higher than the disk holds.
-							if diskInfo.DiskTotalBytes > 0 {
-								vs.DiskCapacity += int64(diskInfo.DiskTotalBytes)
-							} else {
-								vs.DiskCapacity += int64(diskInfo.MaxVolumeCount) * int64(volumeSizeLimitMB) * 1024 * 1024
-							}
 
-							// Count regular volumes and calculate disk usage.
-							// A remote-tiered volume reports its cloud object's
-							// size; keep those bytes out of the local disk usage
-							// that is compared against DiskCapacity.
+							// Count regular volumes. A remote-tiered volume
+							// reports its cloud object's size; keep those bytes
+							// out of the local disk usage that is compared
+							// against DiskCapacity.
+							var diskLocalSize int64
 							for _, volInfo := range diskInfo.VolumeInfos {
 								vs.Volumes++
 								if volInfo.RemoteStorageName != "" {
 									vs.RemoteSize += int64(volInfo.Size)
 								} else {
-									vs.DiskUsage += int64(volInfo.Size)
+									diskLocalSize += int64(volInfo.Size)
 								}
 							}
 
 							// Accumulate EC shard information across all disks for this volume server
 							for _, ecShardInfo := range diskInfo.EcShardInfos {
+								diskLocalSize += erasure_coding.EcShardsTotalSize(ecShardInfo)
 								volumeId := ecShardInfo.Id
 								ecShardAccumulator[volumeId] = append(ecShardAccumulator[volumeId], ecShardInfo)
 							}
+
+							capacity, usage := diskCapacityAndUsage(diskInfo, volumeSizeLimitMB, diskLocalSize)
+							vs.DiskCapacity += capacity
+							vs.DiskUsage += usage
 						}
 
 						// Process accumulated EC shard information per volume
@@ -547,7 +601,6 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 								if shardSize, exists := allShardSizes[shardId]; exists {
 									ecInfo.ShardSizes[int(shardId)] = shardSize
 									ecInfo.TotalSize += shardSize
-									vs.DiskUsage += shardSize // Add EC shard size to total disk usage
 								}
 							}
 
@@ -571,6 +624,9 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 		return nil, err
 	}
 
+	// Versions are not in the heartbeat topology; ask each server directly.
+	s.fillVolumeServerVersions(volumeServerMap, dataNodes)
+
 	// Convert map back to slice
 	var volumeServers []VolumeServer
 	for _, vs := range volumeServerMap {
@@ -590,10 +646,29 @@ func (s *AdminServer) GetClusterVolumeServers() (*ClusterVolumeServersData, erro
 	}
 
 	return &ClusterVolumeServersData{
-		VolumeServers:      volumeServers,
-		TotalVolumeServers: len(volumeServers),
-		TotalVolumes:       totalVolumes,
-		TotalCapacity:      totalCapacity,
-		LastUpdated:        time.Now(),
+		VolumeServers:           volumeServers,
+		TotalVolumeServers:      len(volumeServers),
+		TotalVolumes:            totalVolumes,
+		TotalCapacity:           totalCapacity,
+		LastUpdated:             time.Now(),
+		DefaultPlacementServers: defaultPlacementServers(volumeServers),
 	}, nil
+}
+
+func defaultPlacementServers(servers []VolumeServer) []VolumeServer {
+	dcRacks := make(map[string][]string)
+	seen := make(map[[2]string]bool)
+	for _, vs := range servers {
+		if key := [2]string{vs.DataCenter, vs.Rack}; !seen[key] {
+			seen[key] = true
+			dcRacks[vs.DataCenter] = append(dcRacks[vs.DataCenter], vs.Rack)
+		}
+	}
+	var stray []VolumeServer
+	for _, vs := range servers {
+		if topology.DefaultPlacementStandsOut(vs.DataCenter, vs.Rack, dcRacks) {
+			stray = append(stray, vs)
+		}
+	}
+	return stray
 }

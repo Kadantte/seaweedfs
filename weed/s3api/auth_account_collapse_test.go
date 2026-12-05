@@ -68,6 +68,21 @@ func TestCheckAccessByOwnershipDeniesNonOwner(t *testing.T) {
 	assert.Equal(t, s3err.ErrNone, s3a.checkAccessByOwnership(owner, "b"), "the actual owner is still allowed")
 }
 
+// With auth off nobody has an account id, so the owner check must not deny:
+// GetBucketOwnershipControls and friends answered AccessDenied to every caller.
+func TestCheckAccessByOwnershipAllowsWhenAuthDisabled(t *testing.T) {
+	adminOwner := AccountAdmin.Id
+	s3a := &S3ApiServer{
+		bucketRegistry: NewBucketRegistry(nil),
+		iam:            &IdentityAccessManagement{},
+	}
+	require.False(t, s3a.iam.isEnabled())
+	s3a.bucketRegistry.setMetadataCache(&BucketMetaData{Name: "b", Owner: &s3.Owner{ID: &adminOwner}})
+
+	req := httptest.NewRequest(http.MethodGet, "/b?ownershipControls=", nil)
+	assert.Equal(t, s3err.ErrNone, s3a.checkAccessByOwnership(req, "b"))
+}
+
 // An account-less identity's synthesized account must be registered in the
 // account lookup so its id resolves to a display name. Otherwise ACL grantee
 // validation and owner display report the id as "not exists" — the regression
@@ -289,4 +304,33 @@ func TestDeclaredAccountOutranksInlineIdentityAccount(t *testing.T) {
 	assert.Equal(t, "Alice Smith", iam.GetAccountNameById("100000000001"), "the declared display name must win")
 	assert.Equal(t, "100000000001", iam.GetAccountIdByEmail("alice@example.com"), "the declared email must stay indexed")
 	assert.Empty(t, iam.GetAccountIdByEmail("wrong@example.com"), "an inline block must not claim an email for a declared account")
+}
+
+// Stored owner strings that name a configured identity or account were never
+// OIDC subjects; recognizing them keeps issuer re-anchoring away from local
+// principals.
+func TestIsConfiguredAccountID(t *testing.T) {
+	resetMemoryStore()
+
+	config := `{
+  "identities": [
+    {"name": "alice", "credentials": [{"accessKey": "alice_ak", "secretKey": "alice_sk"}], "actions": ["Read"]},
+    {"name": "bob", "account": {"id": "100000000002"}, "credentials": [{"accessKey": "bob_ak", "secretKey": "bob_sk"}], "actions": ["Read"]}
+  ]
+}`
+	tmp, err := os.CreateTemp("", "s3-config-*.json")
+	require.NoError(t, err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(config)
+	require.NoError(t, err)
+	require.NoError(t, tmp.Close())
+
+	iam := NewIdentityAccessManagementWithStore(&S3ApiServerOption{Config: tmp.Name()}, nil, "memory")
+
+	for _, id := range []string{"admin", "anonymous", "alice", "bob", "100000000002"} {
+		assert.True(t, iam.isConfiguredAccountID(id), "%q is a configured local account", id)
+	}
+	for _, id := range []string{"mallory", "alice-sub", "000000000042"} {
+		assert.False(t, iam.isConfiguredAccountID(id), "%q is not a configured local account", id)
+	}
 }

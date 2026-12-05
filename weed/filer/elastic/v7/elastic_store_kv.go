@@ -37,15 +37,28 @@ func (store *ElasticStore) KvGet(ctx context.Context, key []byte) (value []byte,
 	if elastic.IsNotFound(err) {
 		return value, filer.ErrKvNotFound
 	}
+	if err != nil {
+		glog.ErrorfCtx(ctx, "find key(%s),%v.", string(key), err)
+		return value, err
+	}
 	if searchResult != nil && searchResult.Found {
 		esEntry := &ESKVEntry{}
-		if err := jsoniter.Unmarshal(searchResult.Source, esEntry); err == nil {
-			return esEntry.Value, nil
+		if err := jsoniter.Unmarshal(searchResult.Source, esEntry); err != nil {
+			return value, fmt.Errorf("decode key %q: %w", key, err)
 		}
+		return esEntry.Value, nil
 	}
-	glog.ErrorfCtx(ctx, "find key(%s),%v.", string(key), err)
 	return value, filer.ErrKvNotFound
 }
+
+// KvBatchGet runs the reads concurrently. A multi-get sends the ids in its
+// JSON body, which does not carry a key that is not UTF-8 the way the URL of
+// KvGet and KvPut does.
+func (store *ElasticStore) KvBatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	return filer.KvGetEach(ctx, store.KvGet, keys, kvBatchGetConcurrency)
+}
+
+const kvBatchGetConcurrency = 16
 
 func (store *ElasticStore) KvPut(ctx context.Context, key []byte, value []byte) (err error) {
 	esEntry := &ESKVEntry{value}

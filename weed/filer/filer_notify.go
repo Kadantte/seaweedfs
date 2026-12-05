@@ -19,8 +19,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/notification"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 func (f *Filer) NotifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry, deleteChunks, isFromOtherCluster bool, signatures []int32) {
@@ -29,6 +31,8 @@ func (f *Filer) NotifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 
 func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry, deleteChunks, isFromOtherCluster bool, signatures []int32) *filer_pb.SubscribeMetadataResponse {
 	if metadataEventsSuppressed(ctx) {
+		// The entry's stamp stays in flight for the covering event the
+		// caller emits itself (the rename handler does).
 		return nil
 	}
 
@@ -44,6 +48,10 @@ func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 	// println("fullpath:", fullpath)
 
 	if strings.HasPrefix(fullpath, SystemLogDir) {
+		// No event covers this write: release its stamp.
+		if newEntry != nil {
+			f.metaLogInflight.release(newEntry.CommitTsNs)
+		}
 		return nil
 	}
 	foundSelf := false
@@ -56,18 +64,21 @@ func (f *Filer) notifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry
 		signatures = append(signatures, f.Signature)
 	}
 
-	event := f.newMetadataEvent(oldEntry, newEntry, deleteChunks, isFromOtherCluster, signatures)
+	event := f.newMetadataEvent(oldEntry, newEntry, deleteChunks, isFromOtherCluster, signatures, f.stampOf(newEntry))
 	// Clear the stamp after the buffer append below - deliberately also on
 	// append failure (see the metaLogInflight comment).
 	defer f.metaLogInflight.done(event.TsNs)
 	eventNotification := event.EventNotification
 
-	if notification.Queue != nil {
-		glog.V(3).Infof("notifying entry update %v", fullpath)
-		if err := notification.Queue.SendMessage(fullpath, eventNotification); err != nil {
-			// throw message
-			glog.Error(err)
+	if !isNotificationWebhooksConf(oldEntry, newEntry) {
+		if notification.Queue != nil {
+			glog.V(3).Infof("notifying entry update %v", fullpath)
+			if err := notification.Queue.SendMessage(fullpath, eventNotification); err != nil {
+				// throw message
+				glog.Error(err)
+			}
 		}
+		f.sendToNotificationWebhooks(fullpath, eventNotification)
 	}
 
 	f.logMetaEvent(ctx, event)
@@ -103,6 +114,23 @@ type metaLogInflight struct {
 func (t *metaLogInflight) stamp() int64 {
 	t.Lock()
 	defer t.Unlock()
+	tsNs := t.nextLocked()
+	if t.stamped == nil {
+		t.stamped = make(map[int64]int)
+	}
+	t.stamped[tsNs]++
+	return tsNs
+}
+
+// fence draws from the same increasing sequence as stamp without registering
+// an event: everything stamped before it is below it, everything after above.
+func (t *metaLogInflight) fence() int64 {
+	t.Lock()
+	defer t.Unlock()
+	return t.nextLocked()
+}
+
+func (t *metaLogInflight) nextLocked() int64 {
 	floor := t.lastStampNs
 	if t.lastClaimNs > floor {
 		floor = t.lastClaimNs
@@ -112,15 +140,44 @@ func (t *metaLogInflight) stamp() int64 {
 		tsNs = floor + 1
 	}
 	t.lastStampNs = tsNs
-	if t.stamped == nil {
-		t.stamped = make(map[int64]int)
-	}
-	t.stamped[tsNs]++
 	return tsNs
+}
+
+// delivered keeps later stamps and fences above a position the buffer
+// assigned: it renumbers an event appended out of stamp order past the
+// last position, which can be past every stamp issued so far.
+func (t *metaLogInflight) delivered(positionNs int64) {
+	t.Lock()
+	defer t.Unlock()
+	if positionNs > t.lastStampNs {
+		t.lastStampNs = positionNs
+	}
 }
 
 // done removes a stamp once the event has been appended to the buffer.
 func (t *metaLogInflight) done(tsNs int64) {
+	t.Lock()
+	defer t.Unlock()
+	if t.stamped[tsNs] <= 1 {
+		delete(t.stamped, tsNs)
+	} else {
+		t.stamped[tsNs]--
+	}
+}
+
+// inFlight reports whether tsNs is a pre-commit stamp still awaiting its
+// buffer append — how an event adopts the stamp an entry carries.
+func (t *metaLogInflight) inFlight(tsNs int64) bool {
+	t.Lock()
+	defer t.Unlock()
+	return t.stamped[tsNs] > 0
+}
+
+// release drops a stamp whose event will never be appended.
+func (t *metaLogInflight) release(tsNs int64) {
+	if tsNs == 0 {
+		return
+	}
 	t.Lock()
 	defer t.Unlock()
 	if t.stamped[tsNs] <= 1 {
@@ -176,11 +233,16 @@ func (f *Filer) LocalFlushedThroughTsNs(nowNs int64) int64 {
 }
 
 // LocalDeliveredThroughTsNs caps a delivery-freshness claim (an idle
-// heartbeat's timestamp) by the oldest in-flight stamp: a stamped-but-
-// unappended event has not been streamed to anyone, and a peer aggregator
-// turns the claim into its delivery low-watermark.
+// heartbeat's timestamp, a listing snapshot) by the oldest in-flight stamp: a
+// stamped-but-unappended event has not been streamed to anyone, nor is its
+// write certain to be visible yet, and a peer aggregator turns the claim into
+// its delivery low-watermark.
 func (f *Filer) LocalDeliveredThroughTsNs(nowNs int64) int64 {
-	return f.metaLogInflight.claimThrough(nowNs)
+	claim := f.metaLogInflight.claimThrough(nowNs)
+	// export how far this filer's delivery claim trails the clock (peer
+	// aggregators turn the claim into their delivery low-watermark)
+	stats.FilerMetaDeliveryClaimAgeSeconds.Set(float64(nowNs-claim) / 1e9)
+	return claim
 }
 
 // StampMetaLogInflightForTest and DoneMetaLogInflightForTest let tests in
@@ -193,7 +255,48 @@ func (f *Filer) DoneMetaLogInflightForTest(tsNs int64) {
 	f.metaLogInflight.done(tsNs)
 }
 
-func (f *Filer) newMetadataEvent(oldEntry, newEntry *Entry, deleteChunks, isFromOtherCluster bool, signatures []int32) *filer_pb.SubscribeMetadataResponse {
+// stampEntryCommitTsNs assigns the mutation's event timestamp to the entry
+// pre-write so the emitted event and stored version carry the same commit
+// time. The stamp stays in flight until the event appends; a write no event
+// covers must release it via releaseEntryCommitTsNs.
+func (f *Filer) stampEntryCommitTsNs(entry *Entry) int64 {
+	tsNs := f.metaLogInflight.stamp()
+	entry.CommitTsNs = tsNs
+	return tsNs
+}
+
+// releaseEntryCommitTsNs drops a stamp no event will adopt.
+func (f *Filer) releaseEntryCommitTsNs(tsNs int64) {
+	f.metaLogInflight.release(tsNs)
+}
+
+// StampEntryCommitTsNs/ReleaseEntryCommitTsNs expose the lifecycle to the
+// filer server's mutation paths.
+func (f *Filer) StampEntryCommitTsNs(entry *Entry) int64 {
+	return f.stampEntryCommitTsNs(entry)
+}
+
+func (f *Filer) ReleaseEntryCommitTsNs(tsNs int64) {
+	f.metaLogInflight.release(tsNs)
+}
+
+// LogFenceTsNs returns a stamp above every event stamped so far; every later
+// event stamps above it, even after the wall clock steps back. It registers
+// nothing in flight, so it never holds back a claim.
+func (f *Filer) LogFenceTsNs() int64 {
+	return f.metaLogInflight.fence()
+}
+
+// stampOf returns the event's timestamp: the entry's in-flight stamp, or a
+// fresh one for events with no newly stamped entry (deletes).
+func (f *Filer) stampOf(newEntry *Entry) int64 {
+	if newEntry != nil && f.metaLogInflight.inFlight(newEntry.CommitTsNs) {
+		return newEntry.CommitTsNs
+	}
+	return f.metaLogInflight.stamp()
+}
+
+func (f *Filer) newMetadataEvent(oldEntry, newEntry *Entry, deleteChunks, isFromOtherCluster bool, signatures []int32, tsNs int64) *filer_pb.SubscribeMetadataResponse {
 	if oldEntry == nil && newEntry == nil {
 		return nil
 	}
@@ -220,20 +323,38 @@ func (f *Filer) newMetadataEvent(oldEntry, newEntry *Entry, deleteChunks, isFrom
 			Signatures:         signatures,
 		},
 		// In flight until appended to the local log buffer (see metaLogInflight).
-		TsNs: f.metaLogInflight.stamp(),
+		TsNs:         tsNs,
+		MutationTsNs: tsNs,
+	}
+}
+
+// notifyRenameTarget wakes the subscribers of a move's destination directory,
+// which the partition key (the source directory) does not cover.
+func notifyRenameTarget(logBuffer *log_buffer.LogBuffer, event *filer_pb.SubscribeMetadataResponse) {
+	if target := filer_pb.MetadataEventTargetDirectory(event); target != event.Directory {
+		logBuffer.NotifySubscribers([]byte(target))
 	}
 }
 
 func (f *Filer) logMetaEvent(ctx context.Context, event *filer_pb.SubscribeMetadataResponse) {
 	data, err := proto.Marshal(event)
 	if err != nil {
-		glog.Errorf("failed to marshal filer_pb.SubscribeMetadataResponse %+v: %v", event, err)
+		glog.Errorf("failed to marshal filer_pb.SubscribeMetadataResponse %s -> %s ts_ns=%d: %v", filer_pb.MetadataEventSourceFullPath(event), filer_pb.MetadataEventTargetFullPath(event), event.TsNs, err)
 		return
 	}
 
-	if err := f.LocalMetaLogBuffer.AddDataToBuffer([]byte(event.Directory), data, event.TsNs); err != nil {
+	tsNs, err := f.LocalMetaLogBuffer.AddDataToBufferAndGetTs([]byte(event.Directory), data, event.TsNs)
+	if err != nil {
 		glog.Errorf("failed to add data to log buffer for %s: %v", event.Directory, err)
+		return
 	}
+	// Before a locked writer releases its path, so a fenced read of that path
+	// lands above the position its event was delivered at.
+	f.metaLogInflight.delivered(tsNs)
+	notifyRenameTarget(f.LocalMetaLogBuffer, event)
+	// The in-memory copy now carries the position the stream assigns it, the
+	// same value subscribers will see delivered.
+	event.TsNs = tsNs
 
 }
 
@@ -246,6 +367,11 @@ func (f *Filer) logMetaEvent(ctx context.Context, event *filer_pb.SubscribeMetad
 // under any configuration that works at all; a cluster running below it says so
 // in the rejection and volumeFileSizeLimit picks the real limit up from there.
 const metadataLogUploadLimit = log_buffer.BufferSize
+
+// shutdownMetadataLogFlushBudget bounds how long metadata-log flushes may keep
+// retrying once the filer is shutting down; Shutdown cancels the shared flush
+// context when it expires.
+const shutdownMetadataLogFlushBudget = 15 * time.Second
 
 var fileSizeLimitPattern = regexp.MustCompile(`file over the limited (\d+) bytes`)
 
@@ -278,17 +404,30 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 
 	// One piece at a time, each retried on its own so a partial success is not
 	// replayed, and the piece size follows the limit the volume servers report.
+	// While the filer keeps running the retry is unbounded so no metadata is
+	// dropped; once Shutdown arms the flush deadline the shared context cancels
+	// and the flush drops what is left instead of holding shutdown open.
 	limit := metadataLogUploadLimit
+	ctx := f.flushCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for len(buf) > 0 {
 		piece := nextLogPiece(buf, limit)
-		if err := f.appendToFile(targetFile, piece); err != nil {
+		if err := f.appendToFile(ctx, targetFile, piece); err != nil {
 			glog.V(0).Infof("metadata log write failed %s: %v", targetFile, err)
 			if reported := volumeFileSizeLimit(err); reported > 0 && reported < limit {
 				glog.V(0).Infof("metadata log upload limit lowered to %d bytes", reported)
 				limit = reported
 				continue
 			}
-			time.Sleep(737 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				logBuffer.NoteFlushDropped(len(buf))
+				glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes left for %s: %v", len(buf), targetFile, ctx.Err())
+				return
+			case <-time.After(737 * time.Millisecond):
+			}
 			continue
 		}
 		buf = buf[len(piece):]
@@ -335,6 +474,10 @@ func isChunkNotFoundError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// "volume N not found" without an answer says nothing about the volume.
+	if errors.Is(err, wdclient.ErrLookupUnanswered) {
+		return false
+	}
 	if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, nethttp.ErrMissingFile) {
 		return true
 	}
@@ -364,7 +507,7 @@ func (f *Filer) ReadPersistedLogBuffer(ctx context.Context, startPosition log_bu
 		return 0, false, ctx.Err()
 	}
 
-	visitor, visitErr := f.collectPersistedLogBuffer(startPosition, stopTsNs)
+	visitor, visitErr := f.collectPersistedLogBuffer(ctx, startPosition, stopTsNs)
 	if visitErr != nil {
 		if visitErr == io.EOF {
 			return
@@ -375,7 +518,7 @@ func (f *Filer) ReadPersistedLogBuffer(ctx context.Context, startPosition log_bu
 
 	// Readahead: run the visitor in a background goroutine so volume server I/O
 	// for the next log file overlaps with event processing and gRPC delivery.
-	const readaheadSize = 1024
+	const readaheadSize = 8192
 	type entryOrErr struct {
 		entry *filer_pb.LogEntry
 		err   error

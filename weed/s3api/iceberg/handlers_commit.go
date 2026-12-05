@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/apache/iceberg-go/table"
 	"github.com/google/uuid"
@@ -51,7 +52,12 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 	req.Identifier = raw.Identifier
 	var statisticsUpdates []statisticsUpdate
 	if len(raw.Requirements) > 0 {
-		if err := json.Unmarshal(raw.Requirements, &req.Requirements); err != nil {
+		normalized, err := normalizeRequirements(raw.Requirements)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid requirements: "+err.Error())
+			return
+		}
+		if err := json.Unmarshal(normalized, &req.Requirements); err != nil {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid requirements: "+err.Error())
 			return
 		}
@@ -105,16 +111,17 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			if isS3TablesNotFound(err) {
-				location := fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+				location := placeNewEntry(bucketName, path.Join(flattenNamespacePath(namespace), tableName+"-"+uuid.New().String()))
 				tableUUID := generatedLegacyUUID
 				baseMetadataVersion := 0
 				baseMetadataLocation := ""
 				var baseMetadata table.Metadata
 
 				var latestMarker *stageCreateMarker
-				if stageCreateEnabled {
+				// only the caller's own stage, matched by its assign-uuid
+				if stagedUUID := assignedTableUUID(raw.Updates); stageCreateEnabled && stagedUUID != "" {
 					var markerErr error
-					latestMarker, markerErr = s.loadLatestStageCreateMarker(r.Context(), bucketName, namespace, tableName)
+					latestMarker, markerErr = s.loadLatestStageCreateMarker(r.Context(), bucketName, namespace, tableName, stagedUUID)
 					if markerErr != nil {
 						writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to load stage-create marker: "+markerErr.Error())
 						return
@@ -141,9 +148,14 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 						writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid staged metadata location: "+parseLocationErr.Error())
 						return
 					}
+					if err := confineMetadataLocation(stagedBucket, stagedPath, bucketName); err != nil {
+						writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+						return
+					}
 					stagedMetadataBytes, loadErr := s.loadMetadataFile(r.Context(), stagedBucket, stagedPath, stagedFileName)
 					if loadErr != nil {
-						if !errors.Is(loadErr, filer_pb.ErrNotFound) {
+						// a staged create's empty placeholder is no template
+						if !errors.Is(loadErr, filer_pb.ErrNotFound) && !errors.Is(loadErr, errEmptyMetadataFile) {
 							writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to load staged metadata: "+loadErr.Error())
 							return
 						}
@@ -169,9 +181,18 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusNotFound, "NoSuchTableException", fmt.Sprintf("Table does not exist: %s", tableName))
 					return
 				}
+				var stagedAt time.Time
+				if latestMarker != nil {
+					stagedAt, _ = time.Parse(time.RFC3339Nano, latestMarker.CreatedAt)
+				}
+				authCtx := r.Context()
+				if !stagedAt.IsZero() {
+					authCtx = s3tables.WithTableStagedAt(authCtx, stagedAt)
+				}
 				// From here the commit creates the table, writing its metadata
-				// file before the create that authorizes it.
-				if authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, tableName, identityName); authErr != nil {
+				// file before the create that authorizes it. The gate takes a
+				// metadata file's location, as that create passes it.
+				if authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location+"/metadata/v1.metadata.json"); authErr != nil {
 					writeManagerError(w, authErr)
 					return
 				}
@@ -196,6 +217,16 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 
+				createBucket, createPath, createLocErr := parseS3Location(location)
+				if createLocErr != nil {
+					writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid table location: "+createLocErr.Error())
+					return
+				}
+				if err := confineMetadataLocation(createBucket, createPath, bucketName); err != nil {
+					writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+					return
+				}
+
 				repairManifests(location)
 
 				result, reqErr := s.finalizeCreateOnCommit(r.Context(), createOnCommitInput{
@@ -211,6 +242,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 					baseMetadataVer:   baseMetadataVersion,
 					updates:           req.Updates,
 					statisticsUpdates: statisticsUpdates,
+					stagedAt:          stagedAt,
 				})
 				if reqErr != nil {
 					writeError(w, reqErr.status, reqErr.errType, reqErr.message)
@@ -223,10 +255,24 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeManagerError(w, err)
 			return
 		}
+		if reqErr := s.authorizeCommit(r.Context(), bucketARN, namespace, tableName, identityName); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+		if reqErr := refuseCatalogOnlyCommit(getResp, tableName); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
 
-		location := tableLocationFromMetadataLocation(getResp.MetadataLocation)
-		if location == "" {
-			location = fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+		location := tableLocation(getResp, bucketName, namespace, tableName)
+		locBucket, locPath, locErr := parseS3Location(location)
+		if locErr != nil {
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid table location: "+locErr.Error())
+			return
+		}
+		if err := confineMetadataLocation(locBucket, locPath, bucketName); err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+			return
 		}
 		tableUUID := uuid.Nil
 		if getResp.Metadata != nil && getResp.Metadata.Iceberg != nil && getResp.Metadata.Iceberg.TableUUID != "" {
@@ -234,25 +280,43 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 				tableUUID = parsed
 			}
 		}
-		if tableUUID == uuid.Nil {
-			tableUUID = generatedLegacyUUID
-		}
 
+		currentBytes, err := s.currentMetadataBytes(r.Context(), getResp, bucketName)
+		if err != nil {
+			glog.Errorf("Iceberg: CommitTable load current metadata for %s: %v", tableName, err)
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to load current metadata")
+			return
+		}
 		var currentMetadata table.Metadata
-		if getResp.Metadata != nil && len(getResp.Metadata.FullMetadata) > 0 {
-			currentMetadata, err = table.ParseMetadataBytes(getResp.Metadata.FullMetadata)
-			if err != nil {
-				glog.Errorf("Iceberg: Failed to parse current metadata for %s: %v", tableName, err)
+		if len(currentBytes) > 0 {
+			cached, parseErr := tableMetadataCache.parse(bucketName, getResp.MetadataLocation, currentBytes)
+			if parseErr != nil {
+				glog.Errorf("Iceberg: Failed to parse current metadata for %s: %v", tableName, parseErr)
 				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to parse current metadata")
 				return
 			}
-		} else {
+			currentMetadata = cached.parsed
+			// A record that kept only a metadata location carries no UUID of
+			// its own; the one in its metadata file is the table's.
+			if tableUUID == uuid.Nil {
+				tableUUID = currentMetadata.TableUUID()
+			}
+		}
+		if tableUUID == uuid.Nil {
+			tableUUID = generatedLegacyUUID
+		}
+		if currentMetadata == nil {
 			currentMetadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
 			if err != nil {
 				glog.Errorf("Iceberg: CommitTable placeholder metadata for %s: %v", tableName, err)
 				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to build current metadata")
 				return
 			}
+		}
+		// the stored UUID follows the metadata the commit builds on, not a
+		// record's that disagrees with it
+		if u := currentMetadata.TableUUID(); u != uuid.Nil {
+			tableUUID = u
 		}
 
 		for _, requirement := range req.Requirements {
@@ -279,6 +343,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		newMetadata, err := builder.Build()
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "BadRequestException", "Failed to build new metadata: "+err.Error())
+			return
+		}
+		if reqErr := keepsLocation(currentMetadata, newMetadata); reqErr != nil {
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
 			return
 		}
 
@@ -315,6 +383,10 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid table location: "+err.Error())
 			return
 		}
+		if err := confineMetadataLocation(metadataBucket, metadataPath, bucketName); err != nil {
+			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
+			return
+		}
 		metadataFileName, newMetadataLocation, err = s.stageCommitMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
@@ -335,12 +407,14 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 			MetadataVersion:  metadataVersion,
 			MetadataLocation: newMetadataLocation,
 		}
+		fitUpdateTableRequest(updateReq)
 
 		err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 			mgrClient := s3tables.NewManagerClient(client)
 			return s.tablesManager.Execute(r.Context(), mgrClient, "UpdateTable", updateReq, nil, identityName)
 		})
 		if err == nil {
+			tableMetadataCache.remember(bucketName, newMetadataLocation, metadataBytes, newMetadata, getResp.MetadataLocation)
 			result := CommitTableResponse{
 				MetadataLocation: newMetadataLocation,
 				Metadata:         newMetadata,
@@ -365,8 +439,8 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 		if cleanupErr := s.deleteMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName); cleanupErr != nil {
 			glog.V(1).Infof("Iceberg: failed to cleanup metadata file %s after update failure: %v", newMetadataLocation, cleanupErr)
 		}
-		glog.Errorf("Iceberg: CommitTable UpdateTable error: %v", err)
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to commit table update: "+err.Error())
+		logManagerError("CommitTable UpdateTable", err)
+		writeManagerError(w, err)
 		return
 	}
 }

@@ -315,6 +315,9 @@ type PolicyEvaluationArgs struct {
 	// inherited from the CreateMultipartUpload request for UploadPart and
 	// UploadPartCopy actions. The empty string means no SSE was used.
 	InheritedSSEAlgorithm string
+
+	// Original complete grant values supplement only positive string conditions in explicit denies, never allows or negative conditions.
+	OriginalGrantConditions map[string][]string
 }
 
 // PolicyCache for caching compiled policies
@@ -620,6 +623,9 @@ func compilePattern(pattern string) (*regexp.Regexp, error) {
 
 // normalizeToStringSlice converts various types to string slice - kept for backward compatibility
 func normalizeToStringSlice(value interface{}) []string {
+	if value == nil {
+		return nil
+	}
 	result, err := normalizeToStringSliceWithError(value)
 	if err != nil {
 		glog.Warningf("unexpected type for policy value: %T, error: %v", value, err)

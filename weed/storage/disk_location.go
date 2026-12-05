@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -38,6 +39,10 @@ type DiskLocation struct {
 	OriginalMaxVolumeCount int32
 	MinFreeSpace           util.MinFreeSpace
 	AvailableSpace         atomic.Uint64
+	// Headroom promised to in-flight copies that statfs cannot see yet.
+	// Probes keep it out of AvailableSpace so they cannot re-spend it; a
+	// copy that lands ends its charge, one that fails removes only its own.
+	ReservedSpace atomic.Uint64
 	// Physical filesystem capacity from the latest CheckDiskSpace probe, reported
 	// to the master so balancing can see real disk fullness, not just slot counts.
 	diskTotalBytes atomic.Uint64
@@ -48,12 +53,33 @@ type DiskLocation struct {
 	// erasure coding
 	ecVolumes     map[needle.VolumeId]*erasure_coding.EcVolume
 	ecVolumesLock sync.RWMutex
+	// vids whose EcVolume was removed from ecVolumes but is still being
+	// destroyed off-lock; the channel closes when Destroy returns. A remount
+	// of the vid must wait for it, or the dying volume could unlink files
+	// the new one just opened.
+	ecVolumesDestroying map[needle.VolumeId]chan struct{}
 
 	ecShardNotifyHandler func(collection string, vid needle.VolumeId, shardId erasure_coding.ShardId, ecVolume *erasure_coding.EcVolume)
+	// storeDirs is the data directory of every disk on this server.
+	storeDirs []string
 
-	isDiskSpaceLow    atomic.Bool
+	// loadGuard serializes a volume's load-and-register against an in-flight
+	// VolumeCopy of the same id on the server. When set, the hook runs before
+	// any file cleanup in loadExistingVolume and its release is held through
+	// SetVolume; a skipped vid is left for the next pass. An explicit mount
+	// is the claim holder's own load and passes ownLoad instead: its hold on
+	// the guard already serializes it, and consulting the hook would skip it.
+	loadGuard func(vid needle.VolumeId) (release func(), skip bool)
+
+	isDiskSpaceLow atomic.Bool
+	// lowVerdict: last verdict from a reading with space values.
+	lowVerdict        atomic.Bool
 	isDiskUnavailable atomic.Bool
-	closeCh           chan struct{}
+	// readOnlyMount: dir or idxDir is on a read-only filesystem. Volumes load
+	// read-only and the location offers no free slots. Fixed at startup.
+	readOnlyMount bool
+	syncBatch     SyncBatchOption
+	closeCh       chan struct{}
 }
 
 func GenerateDirUuid(dir string) (dirUuidString string, err error) {
@@ -91,10 +117,31 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 		idxDir = dir
 	} else {
 		idxDir = util.ResolvePath(idxDir)
+		if err := os.MkdirAll(idxDir, 0755); err != nil {
+			glog.Fatalf("cannot create idx dir %s: %v", idxDir, err)
+		}
+	}
+	readOnlyMount := util.IsReadOnlyMount(dir) || util.IsReadOnlyMount(idxDir)
+	if readOnlyMount {
+		glog.V(0).Infof("%s is on a read-only filesystem: its volumes load read-only, no new volumes", dir)
 	}
 	dirUuid, err := GenerateDirUuid(dir)
 	if err != nil {
-		glog.Fatalf("cannot generate uuid of dir %s: %v", dir, err)
+		if !readOnlyMount {
+			glog.Fatalf("cannot generate uuid of dir %s: %v", dir, err)
+		}
+		// The uuid file cannot be written on a read-only mount; derive a
+		// stable one from the directory plus its device and host so restarts
+		// report the same id and independent disks at the same path differ.
+		diskKey := dir
+		if fi, statErr := os.Stat(dir); statErr == nil {
+			diskKey = fmt.Sprintf("%s@%x", dir, util.FileDeviceId(fi))
+		}
+		if host, hostErr := os.Hostname(); hostErr == nil {
+			diskKey = host + "|" + diskKey
+		}
+		dirUuid = uuid.NewSHA1(uuid.NameSpaceOID, []byte(diskKey)).String()
+		glog.V(0).Infof("%s has no stored uuid and is read-only; using derived uuid %s", dir, dirUuid)
 	}
 	// Defensive copy of tags to prevent external mutation
 	var copiedTags []string
@@ -111,9 +158,12 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 		MaxVolumeCount:         maxVolumeCount,
 		OriginalMaxVolumeCount: maxVolumeCount,
 		MinFreeSpace:           minFreeSpace,
+		readOnlyMount:          readOnlyMount,
+		syncBatch:              DefaultSyncBatchOption,
 	}
 	location.volumes = make(map[needle.VolumeId]*Volume)
 	location.ecVolumes = make(map[needle.VolumeId]*erasure_coding.EcVolume)
+	location.ecVolumesDestroying = make(map[needle.VolumeId]chan struct{})
 	location.closeCh = make(chan struct{})
 	go func() {
 		location.CheckDiskSpace(config)
@@ -202,7 +252,7 @@ func vifIsEcVolume(vifPath string) bool {
 	return err == nil && vi.GetEcShardConfig() != nil
 }
 
-func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleMapKind, skipIfEcVolumesExists bool, ldbTimeout int64, diskId uint32) bool {
+func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleMapKind, skipIfEcVolumesExists bool, ldbTimeout int64, diskId uint32, ownLoad bool) bool {
 	volumeName := getValidVolumeName(basename)
 	if volumeName == "" {
 		return false
@@ -213,6 +263,20 @@ func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleM
 	if err != nil {
 		glog.Warningf("get volume id failed, %s, err : %s", volumeName, err)
 		return false
+	}
+
+	// A copy of this volume may be mid-flight: the .note cleanup below would
+	// unlink files it is still writing, and a register here could slip past
+	// its own recheck. Skip the volume while a copy owns it and hold the
+	// guard through registration so the copy's recheck either sees the
+	// volume (and aborts) or runs first. The claim holder's own load skips
+	// the consult; its hold on the guard is the serialization.
+	if l.loadGuard != nil && !ownLoad {
+		release, skip := l.loadGuard(vid)
+		if skip {
+			return false
+		}
+		defer release()
 	}
 
 	// Sweep a leftover empty .dat stub before any EC presence checks below.
@@ -343,7 +407,7 @@ func (l *DiskLocation) concurrentLoadingVolumes(needleMapKind NeedleMapKind, con
 		go func() {
 			defer wg.Done()
 			for basename := range task_queue {
-				_ = l.loadExistingVolume(basename, needleMapKind, true, ldbTimeout, diskId)
+				_ = l.loadExistingVolume(basename, needleMapKind, true, ldbTimeout, diskId, false)
 			}
 		}()
 	}
@@ -433,9 +497,24 @@ func (l *DiskLocation) reconcileCompactStates() {
 		if loaded {
 			continue
 		}
+		// A VolumeCopy of this id can be mid-flight at the same basenames:
+		// rolling a leftover commit forward would rename compaction temps
+		// over the files it is writing. Same skip the load path takes; a
+		// later pass reconciles the leftover.
+		var release func()
+		if l.loadGuard != nil {
+			var skip bool
+			release, skip = l.loadGuard(k.vid)
+			if skip {
+				continue
+			}
+		}
 		v := &Volume{dir: l.Directory, dirIdx: l.IdxDirectory, Collection: k.collection, Id: k.vid}
 		if err := v.reconcileCompactState(); err != nil {
 			glog.Errorf("volume %d: reconcile interrupted compaction failed: %v", k.vid, err)
+		}
+		if release != nil {
+			release()
 		}
 	}
 }
@@ -458,7 +537,7 @@ func (l *DiskLocation) DeleteCollectionFromDiskLocation(collection string) (dele
 	wg.Add(2)
 	go func() {
 		for k, v := range delVolsMap {
-			if err := v.Destroy(false, false); err != nil {
+			if err := v.Destroy(false, false, false); err != nil {
 				errChain <- err
 			} else {
 				l.volumesLock.Lock()
@@ -471,8 +550,12 @@ func (l *DiskLocation) DeleteCollectionFromDiskLocation(collection string) (dele
 	}()
 
 	go func() {
-		for _, v := range delEcVolsMap {
+		for k, v := range delEcVolsMap {
 			v.Destroy()
+			l.ecVolumesLock.Lock()
+			done := l.ecVolumesDestroying[k]
+			l.ecVolumesLock.Unlock()
+			close(done)
 		}
 		wg.Done()
 	}()
@@ -494,12 +577,12 @@ func (l *DiskLocation) DeleteCollectionFromDiskLocation(collection string) (dele
 	return
 }
 
-func (l *DiskLocation) deleteVolumeById(vid needle.VolumeId, onlyEmpty bool, keepRemoteData bool) (found bool, e error) {
+func (l *DiskLocation) deleteVolumeById(vid needle.VolumeId, onlyEmpty bool, onlyGarbage bool, keepRemoteData bool) (found bool, e error) {
 	v, ok := l.volumes[vid]
 	if !ok {
 		return
 	}
-	e = v.Destroy(onlyEmpty, keepRemoteData)
+	e = v.Destroy(onlyEmpty, onlyGarbage, keepRemoteData)
 	if e != nil {
 		return
 	}
@@ -508,16 +591,24 @@ func (l *DiskLocation) deleteVolumeById(vid needle.VolumeId, onlyEmpty bool, kee
 	return
 }
 
-func (l *DiskLocation) LoadVolume(diskId uint32, vid needle.VolumeId, needleMapKind NeedleMapKind) bool {
+func (l *DiskLocation) LoadVolume(diskId uint32, vid needle.VolumeId, needleMapKind NeedleMapKind, collection *string, ownLoad bool) bool {
+	if collection != nil {
+		for _, ext := range []string{".vif", ".idx"} {
+			filename := VolumeFileName(l.Directory, *collection, int(vid)) + ext
+			if fi, err := os.Stat(filename); err == nil && !fi.IsDir() {
+				return l.loadExistingVolume(fi.Name(), needleMapKind, false, 0, diskId, ownLoad)
+			}
+		}
+	}
 	if fileInfo, found := l.LocateVolume(vid); found {
-		return l.loadExistingVolume(fileInfo.Name(), needleMapKind, false, 0, diskId)
+		return l.loadExistingVolume(fileInfo.Name(), needleMapKind, false, 0, diskId, ownLoad)
 	}
 	return false
 }
 
 var ErrVolumeNotFound = fmt.Errorf("volume not found")
 
-func (l *DiskLocation) DeleteVolume(vid needle.VolumeId, onlyEmpty bool, keepRemoteData bool) error {
+func (l *DiskLocation) DeleteVolume(vid needle.VolumeId, onlyEmpty bool, onlyGarbage bool, keepRemoteData bool) error {
 	l.volumesLock.Lock()
 	defer l.volumesLock.Unlock()
 
@@ -525,7 +616,7 @@ func (l *DiskLocation) DeleteVolume(vid needle.VolumeId, onlyEmpty bool, keepRem
 	if !ok {
 		return ErrVolumeNotFound
 	}
-	_, err := l.deleteVolumeById(vid, onlyEmpty, keepRemoteData)
+	_, err := l.deleteVolumeById(vid, onlyEmpty, onlyGarbage, keepRemoteData)
 	return err
 }
 
@@ -545,7 +636,7 @@ func (l *DiskLocation) UnloadVolume(vid needle.VolumeId) error {
 func (l *DiskLocation) unmountVolumeByCollection(collectionName string) map[needle.VolumeId]*Volume {
 	deltaVols := make(map[needle.VolumeId]*Volume, 0)
 	for k, v := range l.volumes {
-		if v.Collection == collectionName && !v.isCompactionInProgress.Load() {
+		if v.Collection == collectionName {
 			deltaVols[k] = v
 		}
 	}
@@ -620,6 +711,29 @@ func (l *DiskLocation) LocalVolumesLen() int {
 	return count
 }
 
+// WritableCollectionVolumesLen counts the local volumes of collection that
+// still take writes: not read-only and, when volumeSizeLimit is known (non
+// zero), with a .dat below it. The .dat size is what the master compares with
+// the limit to stop writes.
+func (l *DiskLocation) WritableCollectionVolumesLen(collection string, volumeSizeLimit uint64) int {
+	l.volumesLock.RLock()
+	defer l.volumesLock.RUnlock()
+
+	count := 0
+	for _, v := range l.volumes {
+		if v.Collection != collection || v.HasRemoteFile() || v.IsReadOnly() {
+			continue
+		}
+		if volumeSizeLimit > 0 {
+			if datSize, _, _ := v.FileStat(); datSize >= volumeSizeLimit {
+				continue
+			}
+		}
+		count++
+	}
+	return count
+}
+
 func (l *DiskLocation) SetStopping() {
 	l.volumesLock.Lock()
 	for _, v := range l.volumes {
@@ -638,10 +752,19 @@ func (l *DiskLocation) Close() {
 	l.volumesLock.Unlock()
 
 	l.ecVolumesLock.Lock()
-	for _, ecVolume := range l.ecVolumes {
-		ecVolume.Close()
+	ecVolumes := make([]*erasure_coding.EcVolume, 0, len(l.ecVolumes))
+	for vid, ecVolume := range l.ecVolumes {
+		ecVolumes = append(ecVolumes, ecVolume)
+		delete(l.ecVolumes, vid)
 	}
 	l.ecVolumesLock.Unlock()
+
+	// Close outside the write lock: EcVolume.Close takes the deletion-journal
+	// lock, which a running ec.decode can hold — closing under the map lock
+	// would stall every EC lookup and invert the map->journal lock order.
+	for _, ecVolume := range ecVolumes {
+		ecVolume.Close()
+	}
 
 	close(l.closeCh)
 	return
@@ -673,15 +796,30 @@ func (l *DiskLocation) UnUsedSpace(volumeSizeLimit uint64) (unUsedSpace uint64) 
 		if vol.IsReadOnly() {
 			continue
 		}
-		datSize, idxSize, _ := vol.FileStat()
-		unUsedSpaceVolume := int64(volumeSizeLimit) - int64(datSize+idxSize)
-		glog.V(4).Infof("Volume stats for %d: volumeSizeLimit=%d, datSize=%d idxSize=%d unused=%d", vol.Id, volumeSizeLimit, datSize, idxSize, unUsedSpaceVolume)
+		footprint := vol.diskFootprint()
+		unUsedSpaceVolume := int64(volumeSizeLimit) - int64(footprint)
+		glog.V(4).Infof("Volume stats for %d: volumeSizeLimit=%d, footprint=%d unused=%d", vol.Id, volumeSizeLimit, footprint, unUsedSpaceVolume)
 		if unUsedSpaceVolume >= 0 {
 			unUsedSpace += uint64(unUsedSpaceVolume)
 		}
 	}
 
 	return
+}
+
+// updateDiskSpaceLow applies MinFreeSpace.IsLowFrom to a reading. Only the
+// disk check goroutine writes the flag. A reading without space values (All
+// is 0) is judged by IsLow alone and leaves the remembered verdict alone.
+func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow bool, desc string) {
+	if s.All == 0 {
+		isLow, desc = l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
+		l.isDiskSpaceLow.Store(isLow)
+		return isLow, desc
+	}
+	isLow, desc = l.MinFreeSpace.IsLowFrom(l.lowVerdict.Load(), s.Free, s.All, s.PercentFree)
+	l.lowVerdict.Store(isLow)
+	l.isDiskSpaceLow.Store(isLow)
+	return isLow, desc
 }
 
 // newDiskStatus is a seam letting a test observe the config CheckDiskSpace probes with.
@@ -704,16 +842,17 @@ func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 		stats.VolumeServerResourceGauge.WithLabelValues(l.Directory, "used").Set(float64(s.Used))
 		stats.VolumeServerResourceGauge.WithLabelValues(l.Directory, "free").Set(float64(s.Free))
 		stats.VolumeServerResourceGauge.WithLabelValues(l.Directory, "avail").Set(float64(available))
-		l.AvailableSpace.Store(available)
+		if pending := l.ReservedSpace.Load(); pending < available {
+			l.AvailableSpace.Store(available - pending)
+		} else {
+			l.AvailableSpace.Store(0)
+		}
 		l.diskTotalBytes.Store(s.All)
 		l.diskFreeBytes.Store(s.Free)
-		isLow, desc := l.MinFreeSpace.IsLow(s.Free, s.PercentFree)
-		if isLow != l.isDiskSpaceLow.Load() {
-			l.isDiskSpaceLow.Store(isLow)
-		}
+		isLow, desc := l.updateDiskSpaceLow(s)
 
 		logLevel := glog.Level(4)
-		if l.isDiskSpaceLow.Load() {
+		if isLow {
 			logLevel = glog.Level(0)
 		}
 

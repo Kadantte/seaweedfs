@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -13,7 +14,9 @@ const (
 	VolumeServerType = "volumeServer"
 	FilerType        = "filer"
 	BrokerType       = "broker"
+	MountType        = "mount"
 	S3Type           = "s3"
+	VectorType       = "vector"
 )
 
 type FilerGroupName string
@@ -23,6 +26,8 @@ type Rack string
 type ClusterNode struct {
 	Address    pb.ServerAddress
 	Version    string
+	LancePort  atomic.Uint32 // set after the node is listed, so read atomically
+	S3Endpoint atomic.Pointer[string]
 	counter    int
 	CreatedTs  time.Time
 	DataCenter DataCenter
@@ -37,6 +42,7 @@ type Cluster struct {
 	filerGroups  *ClusterNodeGroups
 	brokerGroups *ClusterNodeGroups
 	s3Groups     *ClusterNodeGroups
+	vectorGroups *ClusterNodeGroups
 }
 
 func newClusterNodeGroups() *ClusterNodeGroups {
@@ -92,6 +98,7 @@ func NewCluster() *Cluster {
 		filerGroups:  newClusterNodeGroups(),
 		brokerGroups: newClusterNodeGroups(),
 		s3Groups:     newClusterNodeGroups(),
+		vectorGroups: newClusterNodeGroups(),
 	}
 }
 
@@ -104,6 +111,8 @@ func (cluster *Cluster) AddClusterNode(ns, nodeType string, dataCenter DataCente
 		return cluster.brokerGroups.AddClusterNode(filerGroup, nodeType, dataCenter, rack, address, version)
 	case S3Type:
 		return cluster.s3Groups.AddClusterNode(filerGroup, nodeType, dataCenter, rack, address, version)
+	case VectorType:
+		return cluster.vectorGroups.AddClusterNode(filerGroup, nodeType, dataCenter, rack, address, version)
 	case MasterType:
 		return buildClusterNodeUpdateMessage(true, filerGroup, nodeType, address)
 	}
@@ -119,6 +128,8 @@ func (cluster *Cluster) RemoveClusterNode(ns string, nodeType string, address pb
 		return cluster.brokerGroups.RemoveClusterNode(filerGroup, nodeType, address)
 	case S3Type:
 		return cluster.s3Groups.RemoveClusterNode(filerGroup, nodeType, address)
+	case VectorType:
+		return cluster.vectorGroups.RemoveClusterNode(filerGroup, nodeType, address)
 	case MasterType:
 		return buildClusterNodeUpdateMessage(false, filerGroup, nodeType, address)
 	}
@@ -133,6 +144,8 @@ func (cluster *Cluster) ListClusterNode(filerGroup FilerGroupName, nodeType stri
 		return cluster.brokerGroups.ListClusterNode(filerGroup)
 	case S3Type:
 		return cluster.s3Groups.ListClusterNode(filerGroup)
+	case VectorType:
+		return cluster.vectorGroups.ListClusterNode(filerGroup)
 	case MasterType:
 	}
 	return
@@ -160,6 +173,8 @@ func (cluster *Cluster) IsKnownNode(nodeType string, address pb.ServerAddress) b
 		groups = cluster.brokerGroups
 	case S3Type:
 		groups = cluster.s3Groups
+	case VectorType:
+		groups = cluster.vectorGroups
 	default:
 		return false
 	}
@@ -190,4 +205,35 @@ func buildClusterNodeUpdateMessage(isAdd bool, filerGroup FilerGroupName, nodeTy
 		},
 	})
 	return
+}
+
+// SetLancePort records the Lance Namespace port a registered S3 gateway serves.
+func (cluster *Cluster) SetLancePort(ns string, address pb.ServerAddress, port uint32) {
+	g := cluster.s3Groups
+	g.RLock()
+	defer g.RUnlock()
+	if m := g.getGroupMembers(FilerGroupName(ns), false); m != nil {
+		if node, found := m.members[address]; found {
+			node.LancePort.Store(port)
+		}
+	}
+}
+
+// SetS3Endpoint records the URL a registered S3 gateway serves the S3 API on.
+func (cluster *Cluster) SetS3Endpoint(ns string, address pb.ServerAddress, endpoint string) {
+	g := cluster.s3Groups
+	g.RLock()
+	defer g.RUnlock()
+	if m := g.getGroupMembers(FilerGroupName(ns), false); m != nil {
+		if node, found := m.members[address]; found {
+			node.S3Endpoint.Store(&endpoint)
+		}
+	}
+}
+
+func (node *ClusterNode) GetS3Endpoint() string {
+	if endpoint := node.S3Endpoint.Load(); endpoint != nil {
+		return *endpoint
+	}
+	return ""
 }

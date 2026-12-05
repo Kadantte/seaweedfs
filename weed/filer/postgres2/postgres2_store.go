@@ -10,7 +10,6 @@ package postgres2
 import (
 	"context"
 	"fmt"
-	"strconv"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
@@ -33,8 +32,6 @@ func (store *PostgresStore2) GetName() string {
 }
 
 func (store *PostgresStore2) Initialize(configuration util.Configuration, prefix string) (err error) {
-	// Absent key keeps a pooled default; an explicit 0 disables the idle pool.
-	configuration.SetDefault(prefix+"connection_max_idle", 2)
 	// Default on so minimal configs are not exposed to duplicate-key tx
 	// poisoning on Postgres; an explicit false still disables it.
 	configuration.SetDefault(prefix+"enableUpsert", true)
@@ -42,28 +39,16 @@ func (store *PostgresStore2) Initialize(configuration util.Configuration, prefix
 		configuration.GetString(prefix+"createTable"),
 		configuration.GetString(prefix+"upsertQuery"),
 		configuration.GetBool(prefix+"enableUpsert"),
-		configuration.GetString(prefix+"username"),
-		configuration.GetString(prefix+"password"),
-		configuration.GetString(prefix+"hostname"),
-		configuration.GetInt(prefix+"port"),
-		configuration.GetString(prefix+"database"),
-		configuration.GetString(prefix+"schema"),
-		configuration.GetString(prefix+"sslmode"),
-		configuration.GetString(prefix+"sslcert"),
-		configuration.GetString(prefix+"sslkey"),
-		configuration.GetString(prefix+"sslrootcert"),
-		configuration.GetString(prefix+"sslcrl"),
-		configuration.GetBool(prefix+"pgbouncer_compatible"),
-		configuration.GetInt(prefix+"connection_max_idle"),
-		configuration.GetInt(prefix+"connection_max_open"),
-		configuration.GetInt(prefix+"connection_max_lifetime_seconds"),
+		postgres.ReadConnection(configuration, prefix),
 	)
 }
 
-func (store *PostgresStore2) initialize(createTable, upsertQuery string, enableUpsert bool, user, password, hostname string, port int, database, schema, sslmode, sslcert, sslkey, sslrootcert, sslcrl string, pgbouncerCompatible bool, maxIdle, maxOpen, maxLifetimeSeconds int) (err error) {
+func (store *PostgresStore2) initialize(createTable, upsertQuery string, enableUpsert bool, conn postgres.Connection) (err error) {
 
 	store.SupportBucketTable = true
-	if createTable == "" {
+	store.SkipDDL = createTable == "false"
+	createTable = postgres.ResolveCreateTableQuery(createTable)
+	if createTable == "" && !store.SkipDDL {
 		createTable = postgres.DefaultCreateTableQuery
 	}
 	if !enableUpsert {
@@ -78,56 +63,14 @@ func (store *PostgresStore2) initialize(createTable, upsertQuery string, enableU
 	}
 	store.SqlGenerator = gen
 
-	// pgx-optimized connection string with better timeouts and connection handling
-	sqlUrl := "connect_timeout=30"
-
-	if hostname != "" {
-		sqlUrl += " host=" + hostname
-	}
-	if port != 0 {
-		sqlUrl += " port=" + strconv.Itoa(port)
+	if err = conn.Open(&store.AbstractSqlStore); err != nil {
+		return err
 	}
 
-	// SSL configuration - pgx provides better SSL support than lib/pq
-	if sslmode != "" {
-		sqlUrl += " sslmode=" + sslmode
-	}
-	if sslcert != "" {
-		sqlUrl += " sslcert=" + sslcert
-	}
-	if sslkey != "" {
-		sqlUrl += " sslkey=" + sslkey
-	}
-	if sslrootcert != "" {
-		sqlUrl += " sslrootcert=" + sslrootcert
-	}
-	if sslcrl != "" {
-		sqlUrl += " sslcrl=" + sslcrl
-	}
-	if user != "" {
-		sqlUrl += " user=" + user
-	}
-	adaptedSqlUrl := sqlUrl
-	if password != "" {
-		sqlUrl += " password=" + password
-		adaptedSqlUrl += " password=ADAPTED"
-	}
-	if database != "" {
-		sqlUrl += " dbname=" + database
-		adaptedSqlUrl += " dbname=" + database
-	}
-	if schema != "" && !pgbouncerCompatible {
-		sqlUrl += " search_path=" + schema
-		adaptedSqlUrl += " search_path=" + schema
-	}
-	db, openErr := postgres.OpenPGXDB(sqlUrl, adaptedSqlUrl, pgbouncerCompatible, maxIdle, maxOpen, maxLifetimeSeconds)
-	if openErr != nil {
-		return openErr
-	}
-	store.DB = db
-
-	if err = store.CreateTable(context.Background(), abstract_sql.DEFAULT_TABLE); err != nil {
-		return fmt.Errorf("init table %s: %v", abstract_sql.DEFAULT_TABLE, err)
+	if !store.SkipDDL {
+		if err = store.CreateTable(context.Background(), abstract_sql.DEFAULT_TABLE); err != nil {
+			return fmt.Errorf("init table %s: %v", abstract_sql.DEFAULT_TABLE, err)
+		}
 	}
 
 	postgres.ConfigureListOrdering(store.DB, gen)

@@ -10,6 +10,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
@@ -38,6 +39,10 @@ type Node struct {
 	rack string // composite rack key (e.g. "dc1:rack1")
 
 	freeSlots int
+	// noReceive marks a node that refused shards (e.g. answered "no space
+	// left"): it stays usable as a move source but is never picked as a target,
+	// regardless of what its freeSlots say.
+	noReceive bool
 	disks     map[uint32]*disk
 	shards    map[volKey]*volumeShards
 }
@@ -47,13 +52,18 @@ type disk struct {
 	diskType   string
 	tags       []string // placement tags, for preferred-tag tiering
 	freeSlots  int
-	shardCount int // total EC shards on this disk across all volumes
+	shardCount int  // total EC shards on this disk across all volumes
+	noReceive  bool // this disk refused a shard; siblings may still receive
 }
 
 type volumeShards struct {
 	collection    string
 	shardBits     erasure_coding.ShardBits            // union across disks
 	diskShardBits map[uint32]erasure_coding.ShardBits // disk_id -> shards of this volume on that disk
+	diskEncodeTs  map[uint32]int64                    // disk_id -> encode-run identity from the disk's .vif
+	// frozen marks a volume whose duplicate shards come from conflicting
+	// encode runs; no phase moves its shards.
+	frozen bool
 }
 
 type rack struct {
@@ -106,6 +116,12 @@ type Options struct {
 	// heterogeneous-capacity racks; when false, by raw shard count. Both the worker
 	// and the shell enable it; the two metrics agree when capacities are uniform.
 	GlobalUtilizationBased bool
+	// RackTotalCapRaised, when set, is called for each volume whose
+	// total-shards-per-rack cap had to be raised above ceil(shards/racks)
+	// because the racks lack room for an even spread. Losing a rack then loses
+	// more shards than an even spread would, so callers log it as a degraded
+	// durability floor. It is called on every Plan while the condition holds.
+	RackTotalCapRaised func(collection string, vid uint32, rackCap, evenCap int)
 }
 
 // move is the internal form carrying node pointers; converted to Move at the end.
@@ -150,6 +166,39 @@ func (n *Node) SetHost(host string) {
 	}
 }
 
+// SetNoReceive marks the node ineligible as a move destination. Use when the
+// node itself refused shards (e.g. answered "no space left") so the heartbeat's
+// free-slot count cannot be trusted; the node can still shed shards as a source.
+func (n *Node) SetNoReceive() {
+	n.noReceive = true
+}
+
+// SetDiskNoReceive marks one disk on the node ineligible as a move destination.
+// An explicit-disk copy can be refused while the node's other disks still have
+// room; a disk_id 0 refusal means the server searched every disk and is a
+// whole-node refusal (SetNoReceive) instead.
+func (n *Node) SetDiskNoReceive(diskID uint32) {
+	if d, ok := n.disks[diskID]; ok {
+		d.noReceive = true
+	}
+}
+
+// receiveSlots is the node's receiving capacity: its aggregate free slots with
+// refused disks subtracted, and 0 for a refused node. Slots a disk just
+// refused are phantom capacity whatever the snapshot reported.
+func (n *Node) receiveSlots() int {
+	if n.noReceive {
+		return 0
+	}
+	free := n.freeSlots
+	for _, d := range n.disks {
+		if d.noReceive {
+			free -= d.freeSlots
+		}
+	}
+	return max(free, 0)
+}
+
 // AddDisk registers a physical disk. shardCount is the disk's total EC shard
 // count across all volumes (used for disk scoring); freeSlots is the per-disk
 // free EC shard slots.
@@ -177,6 +226,19 @@ func (n *Node) AddShards(vid uint32, collection string, diskID uint32, bits eras
 	}
 	vs.shardBits |= bits
 	vs.diskShardBits[diskID] |= bits
+}
+
+// SetEncodeTs records the encode-run identity (the heartbeat's encode_ts_ns)
+// of the volume's shards on diskID. Call it after AddShards for that disk.
+func (n *Node) SetEncodeTs(vid uint32, collection string, diskID uint32, encodeTsNs int64) {
+	vs, ok := n.shards[volKey{collection: collection, vid: vid}]
+	if !ok {
+		return
+	}
+	if vs.diskEncodeTs == nil {
+		vs.diskEncodeTs = make(map[uint32]int64)
+	}
+	vs.diskEncodeTs[diskID] = encodeTsNs
 }
 
 // Plan runs the full multi-phase EC balance policy and returns the proposed
@@ -244,16 +306,25 @@ func Plan(topo *Topology, opts Options) []Move {
 	var all []*move
 	for _, collection := range collections {
 		for _, vk := range byCollection[collection] {
-			m := detectDuplicateShards(vk, nodes)
+			if isFrozen(vk, nodes) {
+				continue
+			}
+			m := detectDuplicateShards(vk, nodes, dataShardsByVolume[vk]+parityShardsByVolume[vk])
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
 		}
 		for _, vk := range byCollection[collection] {
-			m := detectCrossRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement)
+			if isFrozen(vk, nodes) {
+				continue
+			}
+			m := detectCrossRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement, opts.RackTotalCapRaised)
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
 		}
 		for _, vk := range byCollection[collection] {
+			if isFrozen(vk, nodes) {
+				continue
+			}
 			m := detectWithinRackImbalance(vk, nodes, racks, opts.DiskType, opts.ImbalanceThreshold, dataShardsByVolume[vk], parityShardsByVolume[vk], opts.ReplicaPlacement)
 			applyMovesToTopology(m, racks)
 			all = append(all, m...)
@@ -290,15 +361,20 @@ func buildRacks(nodes map[string]*Node) map[string]*rack {
 			racks[n.rack] = r
 		}
 		r.nodes[n.id] = n
-		r.freeSlots += n.freeSlots
+		r.freeSlots += n.receiveSlots()
 	}
 	return racks
 }
 
 // detectDuplicateShards finds shards present on more than one node and proposes
-// deleting all copies but the one on the node with the most free slots.
-func detectDuplicateShards(vk volKey, nodes map[string]*Node) []*move {
+// deleting all copies but one. When the copies come from different encode runs,
+// only a copy from the one run that has a complete shard set is kept: filters can
+// hide shards but not add them, so that run is complete whatever the snapshot
+// leaves out. Without such a run the copies are left alone and the volume is
+// frozen, so later phases cannot move one copy onto another.
+func detectDuplicateShards(vk volKey, nodes map[string]*Node, totalShards int) []*move {
 	shardLocations := make(map[int][]*Node)
+	runShards := make(map[int64]erasure_coding.ShardBits)
 	for _, node := range nodes {
 		info, ok := node.shards[vk]
 		if !ok {
@@ -307,25 +383,58 @@ func detectDuplicateShards(vk volKey, nodes map[string]*Node) []*move {
 		for sid := range info.shardBits.All() {
 			shardLocations[int(sid)] = append(shardLocations[int(sid)], node)
 		}
+		for diskID, bits := range info.diskShardBits {
+			ts := info.diskEncodeTs[diskID]
+			runShards[ts] |= bits
+		}
 	}
+	completeRun, hasCompleteRun := onlyCompleteRun(runShards, totalShards)
 
 	var moves []*move
-	for shardID, locs := range shardLocations {
+	for _, shardID := range sortedShardIDs(shardLocations) {
+		locs := shardLocations[shardID]
+		if len(locs) == 1 {
+			if _, ok := shardEncodeRun(locs[0], vk, shardID); !ok {
+				glog.Warningf("ec balance: volume %d shard %d has copies from different encode runs on node %s; leaving the volume as is", vk.vid, shardID, locs[0].id)
+				freezeVolume(vk, nodes)
+				return nil
+			}
+		}
 		if len(locs) <= 1 {
 			continue
+		}
+		keepable := locs
+		if !sameEncodeRun(locs, vk, shardID) {
+			keepable = nil
+			if hasCompleteRun {
+				for _, node := range locs {
+					if ts, ok := shardEncodeRun(node, vk, shardID); ok && ts == completeRun {
+						keepable = append(keepable, node)
+					}
+				}
+			}
+			if len(keepable) == 0 {
+				glog.Warningf("ec balance: volume %d shard %d has copies from different encode runs and no complete run to keep; leaving the volume as is", vk.vid, shardID)
+				freezeVolume(vk, nodes)
+				return nil
+			}
 		}
 		// Keep the copy on the node with the most free slots and delete the
 		// duplicates from the more-constrained nodes, relieving capacity pressure
 		// where it is tightest. Sort ascending by free slots (tie-break on node id
 		// for determinism) and keep the last entry.
-		sort.Slice(locs, func(i, j int) bool {
-			if locs[i].freeSlots != locs[j].freeSlots {
-				return locs[i].freeSlots < locs[j].freeSlots
+		sort.Slice(keepable, func(i, j int) bool {
+			if keepable[i].freeSlots != keepable[j].freeSlots {
+				return keepable[i].freeSlots < keepable[j].freeSlots
 			}
-			return locs[i].id < locs[j].id
+			return keepable[i].id < keepable[j].id
 		})
-		keep := locs[len(locs)-1]
-		for _, node := range locs[:len(locs)-1] {
+		keep := keepable[len(keepable)-1]
+		sort.Slice(locs, func(i, j int) bool { return locs[i].id < locs[j].id })
+		for _, node := range locs {
+			if node == keep {
+				continue
+			}
 			moves = append(moves, &move{
 				volumeID:   vk.vid,
 				shardID:    shardID,
@@ -342,83 +451,266 @@ func detectDuplicateShards(vk volKey, nodes map[string]*Node) []*move {
 	return moves
 }
 
+// shardEncodeRun is the encode run of the node's copy of the shard (0 when
+// unreported), and false when the node holds it on disks of different runs.
+func shardEncodeRun(node *Node, vk volKey, shardID int) (int64, bool) {
+	info, ok := node.shards[vk]
+	if !ok {
+		return 0, false
+	}
+	sid := erasure_coding.ShardId(shardID)
+	run, found := int64(0), false
+	for diskID, bits := range info.diskShardBits {
+		if !bits.Has(sid) {
+			continue
+		}
+		ts := info.diskEncodeTs[diskID]
+		if found && ts != run {
+			return 0, false
+		}
+		run, found = ts, true
+	}
+	return run, found
+}
+
+func sameEncodeRun(locs []*Node, vk volKey, shardID int) bool {
+	first, ok := shardEncodeRun(locs[0], vk, shardID)
+	if !ok {
+		return false
+	}
+	for _, node := range locs[1:] {
+		if ts, ok := shardEncodeRun(node, vk, shardID); !ok || ts != first {
+			return false
+		}
+	}
+	return true
+}
+
+// onlyCompleteRun returns the encode run holding every shard id, and false when
+// no run or more than one does, or when the only complete one is unreported.
+func onlyCompleteRun(runShards map[int64]erasure_coding.ShardBits, totalShards int) (int64, bool) {
+	var complete int64
+	found := false
+	for ts, bits := range runShards {
+		if totalShards <= 0 || bits.Count() < totalShards {
+			continue
+		}
+		if found {
+			return 0, false
+		}
+		complete, found = ts, true
+	}
+	return complete, found && complete != 0
+}
+
+// Freeze keeps the volume's shards on this node out of every phase while still
+// counting them toward the node's load. Call it after AddShards.
+func (n *Node) Freeze(vid uint32, collection string) {
+	if info, ok := n.shards[volKey{collection: collection, vid: vid}]; ok {
+		info.frozen = true
+	}
+}
+
+func freezeVolume(vk volKey, nodes map[string]*Node) {
+	for _, node := range nodes {
+		if info, ok := node.shards[vk]; ok {
+			info.frozen = true
+		}
+	}
+}
+
+func isFrozen(vk volKey, nodes map[string]*Node) bool {
+	for _, node := range nodes {
+		if info, ok := node.shards[vk]; ok && info.frozen {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedShardIDs(m map[int][]*Node) []int {
+	ids := make([]int, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	return ids
+}
+
 // detectCrossRackImbalance spreads a volume's shards across racks in two passes
-// (data, then parity with anti-affinity to data-bearing racks). Returns nil if
-// the overall distribution is below the imbalance threshold.
-func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShards, parityShards int, rp *super_block.ReplicaPlacement) []*move {
+// (data, then parity with anti-affinity to data-bearing racks), keeping each
+// rack's total within planRackTotalCap. Returns nil if the overall distribution
+// is below the imbalance threshold and no rack is above the total cap.
+func detectCrossRackImbalance(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, threshold float64, dataShards, parityShards int, rp *super_block.ReplicaPlacement, onCapRaised func(collection string, vid uint32, rackCap, evenCap int)) []*move {
 	numRacks := len(racks)
 	if numRacks <= 1 {
 		return nil
 	}
 
+	// The per-type caps below spread data and parity independently, so together
+	// they can still stack e.g. 2 data + 1 parity on one rack. Cap the TOTAL per
+	// rack too, at the lowest value the racks' capacity allows.
+	rackShardCount := countShardsByRack(vk, nodes)
+	totalShards := 0
+	for _, n := range rackShardCount {
+		totalShards += n
+	}
+	totalCap := planRackTotalCap(vk, racks, rackShardCount, totalShards, rp)
+	if evenCap := ceilDivide(totalShards, numRacks); totalCap > evenCap && onCapRaised != nil {
+		onCapRaised(vk.collection, vk.vid, totalCap, evenCap)
+	}
+	aboveTotalCap := func() bool {
+		for _, n := range rackShardCount {
+			if n > totalCap {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Gate on per-type spread: act when data OR parity shards are unevenly
 	// distributed across racks, even if the per-rack totals happen to be even.
+	// A rack above the total cap is a durability bound, not skew, so it bypasses
+	// the threshold.
 	gateData, gateParity := shardsByGroup(vk, nodes, dataShards, func(n *Node) string { return n.rack })
-	if !typeImbalanced(gateData, numRacks, threshold) && !typeImbalanced(gateParity, numRacks, threshold) {
+	if !aboveTotalCap() && !typeImbalanced(gateData, numRacks, threshold) && !typeImbalanced(gateParity, numRacks, threshold) {
 		return nil
 	}
 
-	rackShardCount := countShardsByRack(vk, nodes)
 	var moves []*move
+	// A shard moves at most once per plan: each move runs as its own task,
+	// possibly in parallel with the others, so a second hop could start before
+	// the first has landed.
+	moved := make(map[int]bool)
+	for {
+		before := len(moves)
 
-	dataPerRack, _ := shardsByGroup(vk, nodes, dataShards, func(n *Node) string { return n.rack })
-	moves = append(moves, balanceShardTypeAcrossRacks(vk, nodes, racks, diskType, dataShards,
-		dataPerRack, rackShardCount, ceilDivide(dataShards, numRacks), nil, rp)...)
+		// The data pass leaves the total cap out (0): ceil(data/racks) <= totalCap
+		// already bounds data, and rackShardCount still includes parity that the
+		// parity pass is about to shed, so a total bound here would block data
+		// moves that fit once that parity has gone.
+		dataPerRack, _ := shardsByGroup(vk, nodes, dataShards, func(n *Node) string { return n.rack })
+		moves = append(moves, balanceShardTypeAcrossRacks(vk, nodes, racks, diskType, dataShards,
+			dataPerRack, rackShardCount, ceilDivide(dataShards, numRacks), 0, nil, rp, moved)...)
 
-	dataPerRack, parityPerRack := shardsByGroup(vk, nodes, dataShards, func(n *Node) string { return n.rack })
-	antiAffinity := make(map[string]bool)
-	for rackID, shards := range dataPerRack {
-		if len(shards) > 0 {
-			antiAffinity[rackID] = true
+		dataPerRack, parityPerRack := shardsByGroup(vk, nodes, dataShards, func(n *Node) string { return n.rack })
+		antiAffinity := make(map[string]bool)
+		for rackID, shards := range dataPerRack {
+			if len(shards) > 0 {
+				antiAffinity[rackID] = true
+			}
+		}
+		moves = append(moves, balanceShardTypeAcrossRacks(vk, nodes, racks, diskType, dataShards,
+			parityPerRack, rackShardCount, ceilDivide(parityShards, numRacks), totalCap, antiAffinity, rp, moved)...)
+
+		// The data pass can run out of destinations before the parity pass frees
+		// slots on other racks. While a rack is still above the total cap, run
+		// another round over the shards not moved yet. A round that continues
+		// moved at least one more shard, so this ends.
+		if len(moves) == before || !aboveTotalCap() {
+			return moves
 		}
 	}
-	moves = append(moves, balanceShardTypeAcrossRacks(vk, nodes, racks, diskType, dataShards,
-		parityPerRack, rackShardCount, ceilDivide(parityShards, numRacks), antiAffinity, rp)...)
-
-	return moves
 }
 
-func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, shardsPerRack map[string][]int, rackShardCount map[string]int, maxPerRack int, antiAffinity map[string]bool, rp *super_block.ReplicaPlacement) []*move {
+// planRackTotalCap returns the lowest per-rack total that the racks can hold a
+// volume's totalShards under (see rackTotalCap). Plan may move any shard, so a
+// rack's shards of the volume count as room there rather than as held in place.
+// Moves of the volume shift slots between racks without changing a rack's
+// shards-plus-free-slots, so the cap holds for the whole cross-rack phase.
+// Under SameRackCount a node's free slots count only up to the shards of the
+// volume it may still take, the limit pickBestNodeForVolume enforces.
+func planRackTotalCap(vk volKey, racks map[string]*rack, rackShardCount map[string]int, totalShards int, rp *super_block.ReplicaPlacement) int {
+	room := make(map[string]int, len(racks))
+	for rk, r := range racks {
+		room[rk] = rackShardCount[rk]
+		if rp == nil || rp.SameRackCount <= 0 {
+			room[rk] += max(r.freeSlots, 0)
+			continue
+		}
+		for _, n := range r.nodes {
+			room[rk] += min(n.receiveSlots(), max(rp.SameRackCount-volumeShardCount(n, vk), 0))
+		}
+	}
+	return rackTotalCap(sortedKeys(racks), nil, room, totalShards)
+}
+
+// balanceShardTypeAcrossRacks spreads one shard type across racks, at most
+// maxPerRack of the type per rack. A totalCap > 0 also bounds each rack's TOTAL
+// shards of the volume: racks above it shed this type, and no move lands on a
+// rack at it. Shards in moved stay put; the ones it moves are added to it.
+func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[string]*rack, diskType string, dataShards int, shardsPerRack map[string][]int, rackShardCount map[string]int, maxPerRack, totalCap int, antiAffinity map[string]bool, rp *super_block.ReplicaPlacement, moved map[int]bool) []*move {
 	if maxPerRack < 1 {
 		maxPerRack = 1
 	}
 	rackKeys := sortedKeys(racks)
 
 	type pending struct {
-		shardID int
-		src     *Node
+		shardID       int
+		src           *Node
+		avoidDataRack bool
 	}
 	var toMove []pending
 	for _, rackID := range rackKeys {
 		shards := append([]int(nil), shardsPerRack[rackID]...)
-		if len(shards) <= maxPerRack {
-			continue
+		// Shards this plan already moved go last, so the shed takes the others.
+		sort.Slice(shards, func(i, j int) bool {
+			if moved[shards[i]] != moved[shards[j]] {
+				return !moved[shards[i]]
+			}
+			return shards[i] < shards[j]
+		})
+		overflow := max(0, len(shards)-maxPerRack)
+		if totalCap > 0 {
+			// A rack above the total cap sheds this type until it fits, even
+			// when the type is within its own cap there.
+			overflow = max(overflow, min(len(shards), rackShardCount[rackID]-totalCap))
 		}
-		sort.Ints(shards)
-		for i := 0; i < len(shards)-maxPerRack; i++ {
+		for i := 0; i < len(shards); i++ {
+			// A parity shard can fit the per-type cap yet share a rack with
+			// data while a data-free rack is empty; such candidates may only
+			// move to a rack without data.
+			avoidDataRack := i >= overflow
+			if moved[shards[i]] || (avoidDataRack && !antiAffinity[rackID]) {
+				continue
+			}
 			if src := nodeInRackHoldingShard(nodes, rackID, vk, shards[i]); src != nil {
-				toMove = append(toMove, pending{shards[i], src})
+				toMove = append(toMove, pending{shards[i], src, avoidDataRack})
 			}
 		}
 	}
 
+	withinLimit := func(r string) bool {
+		if totalCap > 0 && rackShardCount[r] >= totalCap {
+			return false
+		}
+		if rp != nil && rp.DiffRackCount > 0 && rackShardCount[r] >= rp.DiffRackCount {
+			return false
+		}
+		return true
+	}
+
 	var moves []*move
 	for _, pm := range toMove {
-		destRack, ok := pickTarget(rackKeys, shardsPerRack, maxPerRack, antiAffinity,
-			func(r string) bool { return racks[r].freeSlots > 0 },
-			func(r string) bool {
-				if rp == nil {
-					return true
-				}
-				if rp.DiffRackCount > 0 && rackShardCount[r] >= rp.DiffRackCount {
-					return false
-				}
-				return true
-			})
+		hasRoom := func(r string) bool {
+			return r != pm.src.rack && rackFreeForType(racks[r], diskType) > 0 &&
+				(!pm.avoidDataRack || !antiAffinity[r])
+		}
+		rackFree := func(r string) int { return rackFreeForType(racks[r], diskType) }
+		destRack, ok := pickTarget(rackKeys, shardsPerRack, maxPerRack, antiAffinity, hasRoom, withinLimit, rackFree)
+		if !ok && totalCap > 0 && rackShardCount[pm.src.rack] > totalCap {
+			// No rack is under the per-type cap. A shard must not stay on a rack
+			// above the total cap while another rack is under it, so relax the
+			// per-type cap up to the total cap; anti-affinity stays a preference
+			// inside pickTarget. Only a source above the total cap may relax:
+			// otherwise the destination just takes over the per-type overflow
+			// and the next Plan moves it back.
+			destRack, ok = pickTarget(rackKeys, shardsPerRack, totalCap, antiAffinity, hasRoom, withinLimit, rackFree)
+		}
 		if !ok {
 			continue
 		}
-		destNode := pickNodeInRack(racks[destRack], vk, rp)
+		destNode := pickNodeInRack(racks[destRack], vk, rp, diskType)
 		if destNode == nil {
 			continue
 		}
@@ -446,29 +738,85 @@ func balanceShardTypeAcrossRacks(vk volKey, nodes map[string]*Node, racks map[st
 		// limited-capacity destination across successive moves.
 		destNode.freeSlots--
 		pm.src.freeSlots++
+		moved[pm.shardID] = true
 	}
 	return moves
 }
 
-func pickNodeInRack(r *rack, vk volKey, rp *super_block.ReplicaPlacement) *Node {
-	return pickBestNodeForVolume(sortedNodeSlice(r.nodes), vk, rp)
+func pickNodeInRack(r *rack, vk volKey, rp *super_block.ReplicaPlacement, diskType string) *Node {
+	return pickBestNodeForVolumeOnDisk(sortedNodeSlice(r.nodes), vk, rp, diskType)
 }
 
-// pickBestNodeForVolume returns the node with the fewest shards of the volume that
-// has a free slot and is under the SameRackCount cap, or nil.
+// pickBestNodeForVolumeOnDisk is pickBestNodeForVolume restricted to nodes with
+// free capacity on a disk of diskType, so the pick cannot land on a node whose
+// room sits on another type.
+func pickBestNodeForVolumeOnDisk(nodes []*Node, vk volKey, rp *super_block.ReplicaPlacement, diskType string) *Node {
+	eligible := make([]*Node, 0, len(nodes))
+	for _, node := range nodes {
+		if freeSlotsForType(node, diskType) > 0 {
+			eligible = append(eligible, node)
+		}
+	}
+	return pickBestNodeForVolume(eligible, vk, rp)
+}
+
+// freeSlotsForType is the node's free EC slots usable by diskType. Per-disk
+// metadata is authoritative when present; without it the node's aggregate
+// stands in so the volume server's own disk selection can place the shard.
+func freeSlotsForType(n *Node, diskType string) int {
+	if n.noReceive {
+		return 0
+	}
+	if len(n.disks) == 0 {
+		return n.freeSlots
+	}
+	free := 0
+	for _, d := range n.disks {
+		if d.freeSlots > 0 && !d.noReceive && (diskType == "" || d.diskType == diskType) {
+			free += d.freeSlots
+		}
+	}
+	return free
+}
+
+func rackFreeForType(r *rack, diskType string) int {
+	free := 0
+	for _, n := range r.nodes {
+		free += freeSlotsForType(n, diskType)
+	}
+	return free
+}
+
+// pickBestNodeForVolume spreads this volume evenly first. Remainders: higher
+// freeSlots, then lower liveShards+assignedThisPlace. SameRackCount is a hard
+// cap (no +1 for debt).
 func pickBestNodeForVolume(nodes []*Node, vk volKey, rp *super_block.ReplicaPlacement) *Node {
 	var best *Node
 	bestCount := -1
+	bestFree := -1
+	bestScore := -1
 	for _, node := range nodes {
-		if node.freeSlots <= 0 {
+		if node.receiveSlots() <= 0 {
 			continue
 		}
 		count := volumeShardCount(node, vk)
 		if rp != nil && rp.SameRackCount > 0 && count >= rp.SameRackCount {
 			continue
 		}
-		if best == nil || count < bestCount {
-			best, bestCount = node, count
+		score := nodeLiveShardCount(node)
+		better := false
+		switch {
+		case best == nil:
+			better = true
+		case count != bestCount:
+			better = count < bestCount
+		case node.freeSlots != bestFree:
+			better = node.freeSlots > bestFree
+		default:
+			better = score < bestScore
+		}
+		if better {
+			best, bestCount, bestFree, bestScore = node, count, node.freeSlots, score
 		}
 	}
 	return best
@@ -559,12 +907,21 @@ func withinRackMachineSpread(vk volKey, r *rack, machines map[string][]*Node, di
 		// shard (free slot, under SameRackCount), so a capped machine is skipped
 		// rather than settled on and the move dropped.
 		destHost, ok := pickTarget(machineKeys, shardsPerMachine, maxPerMachine, nil,
-			func(h string) bool { return h != pm.src.host && pickBestNodeForVolume(machines[h], vk, rp) != nil },
-			func(string) bool { return true })
+			func(h string) bool {
+				return h != pm.src.host && pickBestNodeForVolumeOnDisk(machines[h], vk, rp, diskType) != nil
+			},
+			func(string) bool { return true },
+			func(h string) int {
+				n := 0
+				for _, node := range machines[h] {
+					n += freeSlotsForType(node, diskType)
+				}
+				return n
+			})
 		if !ok {
 			continue
 		}
-		destNode := pickBestNodeForVolume(machines[destHost], vk, rp)
+		destNode := pickBestNodeForVolumeOnDisk(machines[destHost], vk, rp, diskType)
 		if destNode == nil {
 			continue
 		}
@@ -646,13 +1003,14 @@ func balanceShardTypeAcrossNodes(vk volKey, r *rack, diskType string, dataShards
 	var moves []*move
 	for _, pm := range toMove {
 		destID, ok := pickTarget(nodeKeys, shardsPerNode, maxPerNode, antiAffinity,
-			func(n string) bool { return n != pm.src.id && r.nodes[n].freeSlots > 0 },
+			func(n string) bool { return n != pm.src.id && freeSlotsForType(r.nodes[n], diskType) > 0 },
 			func(n string) bool {
 				if rp != nil && rp.SameRackCount > 0 {
 					return nodeShardCount[n] < rp.SameRackCount
 				}
 				return true
-			})
+			},
+			func(n string) int { return freeSlotsForType(r.nodes[n], diskType) })
 		if !ok {
 			continue
 		}
@@ -730,113 +1088,191 @@ func detectGlobalImbalance(nodes map[string]*Node, racks map[string]*rack, diskT
 		if iterations <= 0 {
 			iterations = totalShards
 		}
+		spread := newRackSpread(r)
+		blocked := make(blockedPairs)
 		for i := 0; i < iterations; i++ {
-			var minNode, maxNode *Node
-			minUtil := math.Inf(1)
-			maxUtil := -1.0
-			var minCount, maxCount int
-			for _, nodeID := range sortedNodeKeys(r.nodes) {
-				count := nodeShardCounts[nodeID]
-				node := r.nodes[nodeID]
-				capacity := nodeCapacity[nodeID]
-				if capacity <= 0 {
-					continue
-				}
-				util := float64(count) / float64(capacity)
-				if util < minUtil && node.freeSlots > 0 {
-					minUtil, minCount, minNode = util, count, node
-				}
-				if util > maxUtil {
-					maxUtil, maxCount, maxNode = util, count, node
-				}
-			}
-			if maxNode == nil || minNode == nil || maxNode.id == minNode.id {
+			m := planGlobalMove(r, spread, blocked, rackMachineCount, nodeShardCounts, nodeCapacity, diskType, dataShardsByVolume, parityShardsByVolume)
+			if m == nil {
 				break
 			}
-
-			maxCap := nodeCapacity[maxNode.id]
-			minCap := nodeCapacity[minNode.id]
-			if maxCap <= 0 || minCap <= 0 {
-				break
-			}
-			if float64(minCount+1)/float64(minCap) > float64(maxCount-1)/float64(maxCap) {
-				break
-			}
-
-			// Prefer a volume absent from the destination's machine (pass 0) before
-			// adding to one already there (pass 1), to keep volumes spread.
-			moved := false
-			for pass := 0; pass < 2 && !moved; pass++ {
-				for _, vk := range sortedVolumeKeys(maxNode.shards) {
-					if moved {
-						break
-					}
-					info := maxNode.shards[vk]
-					minInfo := minNode.shards[vk]
-					volumeOnMinMachine := machineHoldsVolume(r, minNode.host, vk)
-					if pass == 0 && volumeOnMinMachine {
-						continue // pass 0: only volumes absent from the destination machine
-					}
-					if pass == 1 {
-						if !volumeOnMinMachine {
-							continue
-						}
-						// Protect the volume's machine spread only where it's achievable
-						// (enough machines for this rack's shards to each stay within
-						// parity); there a cross-machine load move is allowed only if it
-						// doesn't raise the destination machine's count past the source's.
-						// Where it isn't achievable, capacity rules and any leveling move
-						// is fine. Feasibility uses the rack's shards, not the whole volume.
-						parity := parityShardsByVolume[vk]
-						spreadFeasible := parity > 0 && rackMachineCount >= ceilDivide(rackVolumeShardCount(r, vk), parity)
-						if spreadFeasible && minNode.host != maxNode.host &&
-							machineVolumeCount(r, minNode.host, vk) >= machineVolumeCount(r, maxNode.host, vk) {
-							continue
-						}
-					}
-					// Walk the volume's actual shard bitmap so custom ratios with more
-					// than the standard total (ids 14..MaxShardCount-1) are candidates too.
-					for sid := range info.shardBits.All() {
-						shardID := int(sid)
-						if minInfo != nil && minInfo.shardBits.Has(sid) {
-							continue
-						}
-						dataShards := dataShardsByVolume[vk]
-						if dataShards <= 0 {
-							dataShards = erasure_coding.DataShardsCount
-						}
-						destDisk := pickBestDiskOnNode(minNode, vk, diskType, shardID, dataShards)
-						moves = append(moves, &move{
-							volumeID:   vk.vid,
-							shardID:    shardID,
-							collection: vk.collection,
-							source:     maxNode,
-							sourceDisk: shardDiskID(maxNode, vk, shardID),
-							target:     minNode,
-							targetDisk: destDisk,
-							phase:      "global",
-						})
-						info.shardBits = info.shardBits.Clear(sid)
-						for diskID := range info.diskShardBits {
-							info.diskShardBits[diskID] = info.diskShardBits[diskID].Clear(sid)
-						}
-						reserveShard(minNode, vk, shardID, destDisk)
-						nodeShardCounts[maxNode.id]--
-						nodeShardCounts[minNode.id]++
-						maxNode.freeSlots++
-						minNode.freeSlots--
-						moved = true
-						break
-					}
-				}
-			}
-			if !moved {
-				break
-			}
+			moves = append(moves, m)
+			vk := volKey{collection: m.collection, vid: m.volumeID}
+			releaseShard(m.source, vk, m.shardID)
+			reserveShard(m.target, vk, m.shardID, m.targetDisk)
+			spread.move(vk, m.source.host, m.target.host)
+			blocked.forget(m.source, m.target)
+			nodeShardCounts[m.source.id]--
+			nodeShardCounts[m.target.id]++
+			m.source.freeSlots++
+			m.target.freeSlots--
 		}
 	}
 
 	return moves
+}
+
+// rackSpread indexes each volume's shard counts in a rack, per machine and in
+// total, so the global phase can check spread without rescanning the rack.
+type rackSpread struct {
+	machine map[volKey]map[string]int
+	rack    map[volKey]int
+}
+
+func newRackSpread(r *rack) rackSpread {
+	s := rackSpread{machine: make(map[volKey]map[string]int), rack: make(map[volKey]int)}
+	for _, n := range r.nodes {
+		for vk, info := range n.shards {
+			c := info.shardBits.Count()
+			if c == 0 {
+				continue
+			}
+			if s.machine[vk] == nil {
+				s.machine[vk] = make(map[string]int)
+			}
+			s.machine[vk][n.host] += c
+			s.rack[vk] += c
+		}
+	}
+	return s
+}
+
+// move records one shard of vk leaving fromHost for toHost within the rack.
+func (s rackSpread) move(vk volKey, fromHost, toHost string) {
+	s.machine[vk][fromHost]--
+	s.machine[vk][toHost]++
+}
+
+// blockedPairs remembers source/target pairs with no movable shard, so a long
+// drain does not rescan them every iteration.
+type blockedPairs map[[2]*Node]bool
+
+// forget drops the pairs a move from source to target can unblock. Losing a
+// shard only narrows source's options and gaining one only narrows target's, so
+// within a machine only target as a source (it holds a new shard) and source as
+// a target (it no longer holds one) can open up. A move between machines also
+// changes the volume's count on both machines, which every pair touching either
+// machine checks.
+func (b blockedPairs) forget(source, target *Node) {
+	crossMachine := source.host != target.host
+	for pair := range b {
+		from, to := pair[0], pair[1]
+		if from == target || to == source ||
+			(crossMachine && (from.host == source.host || from.host == target.host || to.host == source.host || to.host == target.host)) {
+			delete(b, pair)
+		}
+	}
+}
+
+// planGlobalMove picks one shard to move from a fuller node to an emptier one in
+// the rack, or returns nil when no move would narrow the gap. Sources are tried
+// fullest first and destinations emptiest first once they hold the shard, so a
+// node whose shards cannot go to the emptiest node still drains to the next one
+// that can take them, such as another disk on its own machine.
+func planGlobalMove(r *rack, spread rackSpread, blocked blockedPairs, rackMachineCount int, counts, capacity map[string]int, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int) *move {
+	util := func(n *Node, delta int) float64 {
+		return float64(counts[n.id]+delta) / float64(capacity[n.id])
+	}
+	var sources, targets []*Node
+	for _, n := range sortedNodeSlice(r.nodes) {
+		if capacity[n.id] <= 0 {
+			continue
+		}
+		sources = append(sources, n)
+		if n.receiveSlots() > 0 {
+			targets = append(targets, n)
+		}
+	}
+	sort.SliceStable(sources, func(i, j int) bool { return util(sources[i], 0) > util(sources[j], 0) })
+	sort.SliceStable(targets, func(i, j int) bool { return util(targets[i], 1) < util(targets[j], 1) })
+	for _, source := range sources {
+		for _, target := range targets {
+			if target.id == source.id {
+				continue
+			}
+			// Targets are ordered by their fullness after taking the shard, so once
+			// one would end up fuller than the source, every later one would too.
+			if util(target, 1) > util(source, -1) {
+				break
+			}
+			pair := [2]*Node{source, target}
+			if blocked[pair] {
+				continue
+			}
+			if m := pickGlobalShard(spread, rackMachineCount, source, target, diskType, dataShardsByVolume, parityShardsByVolume); m != nil {
+				return m
+			}
+			blocked[pair] = true
+		}
+	}
+	return nil
+}
+
+// pickGlobalShard returns a move of one of source's shards to target that keeps
+// each volume spread across machines, or nil.
+func pickGlobalShard(spread rackSpread, rackMachineCount int, source, target *Node, diskType string, dataShardsByVolume, parityShardsByVolume map[volKey]int) *move {
+	sameMachine := source.host == target.host
+	// Prefer a volume absent from the target's machine (pass 0) before adding to
+	// one already there (pass 1), to keep volumes spread.
+	for pass := 0; pass < 2; pass++ {
+		for _, vk := range sortedVolumeKeys(source.shards) {
+			info := source.shards[vk]
+			if info.frozen {
+				continue
+			}
+			targetInfo := target.shards[vk]
+			volumeOnTargetMachine := spread.machine[vk][target.host] > 0
+			if pass == 0 && volumeOnTargetMachine {
+				continue // pass 0: only volumes absent from the target machine
+			}
+			if pass == 1 {
+				if !volumeOnTargetMachine {
+					continue
+				}
+				if sameMachine {
+					// The machine's count is unchanged; keep the volume on as many
+					// of the machine's disks as before by not doubling up on one.
+					if targetInfo != nil && targetInfo.shardBits.Count() > 0 {
+						continue
+					}
+				} else {
+					// Protect the volume's machine spread only where it's achievable
+					// (enough machines for this rack's shards to each stay within
+					// parity); there a cross-machine load move is allowed only if it
+					// doesn't raise the target machine's count past the source's.
+					// Where it isn't achievable, capacity rules and any leveling move
+					// is fine. Feasibility uses the rack's shards, not the whole volume.
+					parity := parityShardsByVolume[vk]
+					spreadFeasible := parity > 0 && rackMachineCount >= ceilDivide(spread.rack[vk], parity)
+					if spreadFeasible && spread.machine[vk][target.host] >= spread.machine[vk][source.host] {
+						continue
+					}
+				}
+			}
+			// Walk the volume's actual shard bitmap so custom ratios with more
+			// than the standard total (ids 14..MaxShardCount-1) are candidates too.
+			for sid := range info.shardBits.All() {
+				if targetInfo != nil && targetInfo.shardBits.Has(sid) {
+					continue
+				}
+				shardID := int(sid)
+				dataShards := dataShardsByVolume[vk]
+				if dataShards <= 0 {
+					dataShards = erasure_coding.DataShardsCount
+				}
+				return &move{
+					volumeID:   vk.vid,
+					shardID:    shardID,
+					collection: vk.collection,
+					source:     source,
+					sourceDisk: shardDiskID(source, vk, shardID),
+					target:     target,
+					targetDisk: pickBestDiskOnNode(target, vk, diskType, shardID, dataShards),
+					phase:      "global",
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // shardsByGroup classifies a volume's shards into data (id < dataShards) and
@@ -864,12 +1300,17 @@ func shardsByGroup(vk volKey, nodes map[string]*Node, dataShards int, key func(*
 
 // pickTarget selects a destination key with room for another shard of a type, in
 // two passes: first excluding anti-affinity targets, then any valid target. Among
-// valid targets it prefers the fewest shards of this type; ties break on sorted
-// key order, so selection is deterministic.
-func pickTarget(candidates []string, shardsPerTarget map[string][]int, maxPerTarget int, antiAffinity map[string]bool, hasFreeSlots, withinLimit func(string) bool) (string, bool) {
+// valid targets it prefers the fewest shards of this type (even spread). Count
+// ties break on remaining freeSlots, not sorted key order: otherwise 14/4
+// leftovers always land on the first rack/machine/node ids and the extra shards
+// of 4+4+3+3 never walk. Equal freeSlots still keep the first seen key so a
+// single run stays deterministic. Node-in-rack Place remainders (after even) are
+// freeSlots then liveShards — see pickNodeInRackEligible.
+func pickTarget(candidates []string, shardsPerTarget map[string][]int, maxPerTarget int, antiAffinity map[string]bool, hasFreeSlots, withinLimit func(string) bool, freeSlots func(string) int) (string, bool) {
 	try := func(skipAnti bool) (string, bool) {
 		best := ""
 		bestCount := maxPerTarget + 1
+		bestFree := -1
 		for _, c := range candidates {
 			if skipAnti && antiAffinity[c] {
 				continue
@@ -883,8 +1324,13 @@ func pickTarget(candidates []string, shardsPerTarget map[string][]int, maxPerTar
 			if !withinLimit(c) {
 				continue
 			}
-			if cnt := len(shardsPerTarget[c]); cnt < bestCount {
-				best, bestCount = c, cnt
+			cnt := len(shardsPerTarget[c])
+			free := 0
+			if freeSlots != nil {
+				free = freeSlots(c)
+			}
+			if best == "" || cnt < bestCount || (cnt == bestCount && free > bestFree) {
+				best, bestCount, bestFree = c, cnt, free
 			}
 		}
 		return best, best != ""
@@ -915,7 +1361,7 @@ func pickBestDiskOnNode(node *Node, vk volKey, diskType string, shardID, dataSha
 		if diskType != "" && d.diskType != diskType {
 			continue
 		}
-		if d.freeSlots <= 0 {
+		if d.freeSlots <= 0 || d.noReceive {
 			continue
 		}
 
@@ -1064,6 +1510,20 @@ func volumeShardCount(node *Node, vk volKey) int {
 		return info.shardBits.Count()
 	}
 	return 0
+}
+
+// nodeLiveShardCount is the disk-level EC shard cardinality (master EcShards),
+// not the UI "EC volumes" count (len of the volume map). Place uses it as the
+// remainder after even-this-volume and freeSlots (with deadband).
+func nodeLiveShardCount(n *Node) int {
+	if n == nil {
+		return 0
+	}
+	total := 0
+	for _, d := range n.disks {
+		total += d.shardCount
+	}
+	return total
 }
 
 func nodeInRackHoldingShard(nodes map[string]*Node, rackID string, vk volKey, shardID int) *Node {

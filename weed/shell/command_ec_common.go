@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -92,10 +93,13 @@ func collectTopologyInfo(commandEnv *CommandEnv, delayBeforeCollecting time.Dura
 	if delayBeforeCollecting > 0 {
 		time.Sleep(delayBeforeCollecting)
 	}
+	return fetchTopologyInfo(context.Background(), commandEnv, &master_pb.VolumeListRequest{})
+}
 
+func fetchTopologyInfo(ctx context.Context, commandEnv *CommandEnv, request *master_pb.VolumeListRequest) (topoInfo *master_pb.TopologyInfo, volumeSizeLimitMb uint64, err error) {
 	var resp *master_pb.VolumeListResponse
-	err = commandEnv.MasterClient.WithClient(context.Background(), false, func(client master_pb.SeaweedClient) error {
-		resp, err = pb.CollectVolumeList(context.Background(), client, &master_pb.VolumeListRequest{})
+	err = commandEnv.MasterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
+		resp, err = pb.CollectVolumeList(ctx, client, request)
 		return err
 	})
 	if err != nil {
@@ -106,22 +110,88 @@ func collectTopologyInfo(commandEnv *CommandEnv, delayBeforeCollecting time.Dura
 }
 
 func collectDataNodes(commandEnv *CommandEnv, delayBeforeCollecting time.Duration) ([]*master_pb.DataNodeInfo, error) {
-	dataNodes := []*master_pb.DataNodeInfo{}
-
 	topo, _, err := collectTopologyInfo(commandEnv, delayBeforeCollecting)
 	if err != nil {
 		return nil, err
 	}
+	return topologyDataNodes(topo), nil
+}
 
+func topologyDataNodes(topo *master_pb.TopologyInfo) []*master_pb.DataNodeInfo {
+	dataNodes := []*master_pb.DataNodeInfo{}
 	for _, dci := range topo.GetDataCenterInfos() {
 		for _, r := range dci.GetRackInfos() {
-			for _, dn := range r.GetDataNodeInfos() {
-				dataNodes = append(dataNodes, dn)
-			}
+			dataNodes = append(dataNodes, r.GetDataNodeInfos()...)
 		}
 	}
+	return dataNodes
+}
 
-	return dataNodes, nil
+// collectVolumeServerAddresses resolves nodes with volumeServerAddresses from
+// a topology-only listing. An explicit node list bounds the lookup and is used
+// as given when the topology is unavailable, so it still works while the
+// master is down.
+func collectVolumeServerAddresses(commandEnv *CommandEnv, nodes string) ([]pb.ServerAddress, error) {
+	if nodes != "" && everyNodeNamesGrpcPort(nodes) {
+		return volumeServerAddresses(nil, nodes), nil
+	}
+	ctx := context.Background()
+	if nodes != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	topo, _, err := fetchTopologyInfo(ctx, commandEnv, &master_pb.VolumeListRequest{TopologyOnly: true})
+	if err != nil {
+		if nodes == "" {
+			return nil, err
+		}
+		glog.V(0).Infof("dialing volume servers as given, topology unavailable: %v", err)
+	}
+	return volumeServerAddresses(topologyDataNodes(topo), nodes), nil
+}
+
+func everyNodeNamesGrpcPort(nodes string) bool {
+	for _, node := range strings.Split(nodes, ",") {
+		node = strings.TrimSpace(node)
+		if node == "" {
+			continue
+		}
+		portsSepIndex := strings.LastIndex(node, ":")
+		if portsSepIndex < 0 || !strings.Contains(node[portsSepIndex+1:], ".") {
+			return false
+		}
+	}
+	return true
+}
+
+// volumeServerAddresses returns the comma-separated nodes, or every data node
+// when nodes is empty, dialing each registered server on its gRPC port unless
+// the node names one.
+func volumeServerAddresses(dataNodes []*master_pb.DataNodeInfo, nodes string) []pb.ServerAddress {
+	registered := make(map[string]pb.ServerAddress, len(dataNodes))
+	all := make([]pb.ServerAddress, 0, len(dataNodes))
+	for _, dn := range dataNodes {
+		addr := pb.NewServerAddressFromDataNode(dn)
+		registered[addr.ToHttpAddress()] = addr
+		all = append(all, addr)
+	}
+	if nodes == "" {
+		return all
+	}
+	addrs := []pb.ServerAddress{}
+	for _, node := range strings.Split(nodes, ",") {
+		node = strings.TrimSpace(node)
+		if node == "" {
+			continue
+		}
+		if addr, found := registered[node]; found {
+			addrs = append(addrs, addr)
+		} else {
+			addrs = append(addrs, pb.ServerAddress(node))
+		}
+	}
+	return addrs
 }
 
 func collectEcNodesForDC(commandEnv *CommandEnv, selectedDataCenter string, diskType types.DiskType) (ecNodes []*EcNode, totalFreeEcSlots int, err error) {
@@ -142,13 +212,37 @@ func EcBalance(commandEnv *CommandEnv, collections []string, dc string, ecReplic
 	return ec.EcBalance(commandEnv.ecEnv(), collections, dc, ecReplicaPlacement, diskType, maxParallelization, ioBytePerSecond, applyBalancing, excludeNodes, volumeIds, nil)
 }
 
-// compileCollectionPattern compiles the -collection value shared by the ec and
-// tier commands: a comma-separated list of collection names, wildcards, and
-// regex patterns. An empty value matches the empty-named collection only, the
-// same as CollectionDefault.
+// compileCollectionPattern compiles the -collection value shared by commands
+// where an empty value means the collection with no name: a comma-separated
+// list of collection names, wildcards, and regex patterns, or CollectionDefault
+// for the empty-named collection.
 func compileCollectionPattern(pattern string) (*wildcard.CollectionMatcher, error) {
 	if strings.TrimSpace(pattern) == "" {
 		pattern = CollectionDefault
 	}
 	return wildcard.CompileCollectionMatcher(pattern)
+}
+
+// resolveEcCollections expands the ec commands' -collection value into
+// collection names. An empty value means the empty-named collection, the same
+// as CollectionDefault. Literal names pass through even when the master does
+// not list them — the listing only contains collections with registered
+// volumes, and ec.rebuild exists to bring back a collection whose volumes all
+// lost their index. Wildcard and regex entries resolve against the listing.
+func resolveEcCollections(commandEnv *CommandEnv, filter string) (collections []string, err error) {
+	if strings.TrimSpace(filter) == "" {
+		filter = CollectionDefault
+	}
+	names, err := ListCollectionNames(commandEnv, false, true)
+	if err != nil {
+		return nil, err
+	}
+	collections, err = wildcard.ExpandCollectionFilter(filter, names)
+	if err != nil {
+		return nil, fmt.Errorf("invalid collection pattern %q: %w", filter, err)
+	}
+	if len(collections) == 0 {
+		return nil, fmt.Errorf("no collections match %q", filter)
+	}
+	return collections, nil
 }

@@ -2,26 +2,37 @@ package filer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func (f *Filer) appendToFile(targetFile string, data []byte) error {
+func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte) error {
 
-	assignResult, uploadResult, err2 := f.assignAndUpload(targetFile, data)
+	assignResult, uploadResult, err2 := f.assignAndUpload(ctx, targetFile, data)
 	if err2 != nil {
 		return err2
 	}
 
+	// The piece is already uploaded; commit it on a detached context so an
+	// expired shutdown deadline does not strand the chunk.
+	ctx = context.WithoutCancel(ctx)
+
+	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), uploadResult.ToPbFileChunk(assignResult.Fid, 0, time.Now().UnixNano()))
+}
+
+// commitAppendedChunk appends an uploaded chunk to the file, releasing the
+// chunk when it cannot be committed: the flush retries with a new upload.
+func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk) error {
 	// find out existing entry
-	fullpath := util.FullPath(targetFile)
-	entry, err := f.FindEntry(context.Background(), fullpath)
-	var offset int64 = 0
+	entry, err := f.FindEntry(ctx, fullpath)
 	if err == filer_pb.ErrNotFound {
 		entry = &Entry{
 			FullPath: fullpath,
@@ -34,18 +45,32 @@ func (f *Filer) appendToFile(targetFile string, data []byte) error {
 			},
 		}
 	} else if err != nil {
+		f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
 		return fmt.Errorf("find %s: %v", fullpath, err)
 	} else {
-		offset = int64(TotalSize(entry.GetChunks()))
+		chunk.Offset = int64(TotalSize(entry.GetChunks()))
 	}
 
 	// append to existing chunks
-	entry.Chunks = append(entry.GetChunks(), uploadResult.ToPbFileChunk(assignResult.Fid, offset, time.Now().UnixNano()))
+	entry.Chunks = append(entry.GetChunks(), chunk)
 
 	// update the entry
-	err = f.CreateEntry(context.Background(), entry, nil, false, false, nil, false, f.MaxFilenameLength)
-
-	return err
+	if err := f.CreateEntry(ctx, entry, nil, false, false, nil, false, f.MaxFilenameLength); err != nil {
+		// A create can store the entry and then fail on its parent folders;
+		// a retry would only append the piece again.
+		stored, findErr := f.FindEntry(ctx, fullpath)
+		if findErr == nil && slices.ContainsFunc(stored.GetChunks(), func(c *filer_pb.FileChunk) bool {
+			return c.GetFileIdString() == chunk.GetFileIdString()
+		}) {
+			glog.V(0).Infof("append to %s landed despite: %v", fullpath, err)
+			return nil
+		}
+		if findErr == nil || errors.Is(findErr, filer_pb.ErrNotFound) {
+			f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
+		}
+		return err
+	}
+	return nil
 }
 
 // resolveMetadataLogAssignDiskType returns the disk type and matched path rule for
@@ -59,19 +84,84 @@ func (f *Filer) resolveMetadataLogAssignDiskType(targetFile string) (string, *fi
 	return util.Nvl(rule.DiskType, f.DefaultDiskType), rule
 }
 
-func (f *Filer) assignAndUpload(targetFile string, data []byte) (*operation.AssignResult, *operation.UploadResult, error) {
-	// assign a volume location
+// metaLogCollectionFor resolves the system metadata log's collection: the
+// filer.options.metaLog.collection override, then the filer default, then the
+// matched storage rule.
+func (f *Filer) metaLogCollectionFor(ruleCollection string) string {
+	return util.Nvl(f.metaLogTargetCollection, f.metaLogCollection, ruleCollection)
+}
+
+func (f *Filer) metaLogReplicationFor(ruleReplication string) string {
+	return util.Nvl(f.metaLogTargetReplication, f.metaLogReplication, ruleReplication)
+}
+
+// metaLogAssignRequests lists the assigns to try, in order, for a metadata log
+// piece: the meta log collection, then the collection the log uses without
+// it, so a meta log collection that cannot grow does not stall the log.
+func (f *Filer) metaLogAssignRequests(targetFile string, size int) []*operation.VolumeAssignRequest {
 	diskType, rule := f.resolveMetadataLogAssignDiskType(targetFile)
-	assignRequest := &operation.VolumeAssignRequest{
+	request := &operation.VolumeAssignRequest{
 		Count:               1,
-		Collection:          util.Nvl(f.metaLogCollection, rule.Collection),
-		Replication:         util.Nvl(f.metaLogReplication, rule.Replication),
+		Collection:          f.metaLogCollectionFor(rule.Collection),
+		Replication:         f.metaLogReplicationFor(rule.Replication),
 		DiskType:            diskType,
 		WritableVolumeCount: rule.VolumeGrowthCount,
-		ExpectedDataSize:    uint64(len(data)),
+		ExpectedDataSize:    uint64(size),
+	}
+	if f.metaLogTargetCollection == "" {
+		return []*operation.VolumeAssignRequest{request}
+	}
+	request.WritableVolumeCount = f.metaLogVolumeGrowthCount
+	shared := *request
+	shared.Collection = util.Nvl(f.metaLogCollection, rule.Collection)
+	shared.Replication = util.Nvl(f.metaLogReplication, rule.Replication)
+	shared.WritableVolumeCount = rule.VolumeGrowthCount
+	if shared.Collection == request.Collection {
+		return []*operation.VolumeAssignRequest{request}
+	}
+	return []*operation.VolumeAssignRequest{request, &shared}
+}
+
+var (
+	metaLogOwnAssignBudget = 10 * time.Second
+	metaLogOwnAssignPause  = time.Minute
+)
+
+// assignMetaLogPiece gives the meta log collection a bounded share of the
+// assign budget, since a collection that cannot grow can keep answering with
+// retryable errors. After it fails, pieces go straight to the fallback for a
+// while instead of waiting on it again at every flush, until the fallback
+// fails too.
+func (f *Filer) assignMetaLogPiece(ctx context.Context, requests []*operation.VolumeAssignRequest) (*operation.AssignResult, error) {
+	if len(requests) == 1 {
+		return operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
+	}
+	if time.Now().UnixNano() >= f.metaLogOwnAssignPausedUntil.Load() {
+		ownCtx, cancel := context.WithTimeout(ctx, metaLogOwnAssignBudget)
+		assignResult, err := operation.Assign(ownCtx, f.GetMaster, f.masterGrpcDialOption(), requests[0])
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return assignResult, err
+		}
+		glog.V(1).Infof("assign metadata log piece in collection %q: %v; using %q for %v", requests[0].Collection, err, requests[1].Collection, metaLogOwnAssignPause)
+		f.metaLogOwnAssignPausedUntil.Store(time.Now().Add(metaLogOwnAssignPause).UnixNano())
+	}
+	assignResult, err := operation.Assign(ctx, f.GetMaster, f.masterGrpcDialOption(), requests[1])
+	if err != nil {
+		f.metaLogOwnAssignPausedUntil.Store(0)
+	}
+	return assignResult, err
+}
+
+func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []byte) (*operation.AssignResult, *operation.UploadResult, error) {
+	// Consecutive events repeat whole chunk lists, but the uploader only
+	// samples the first bytes before deciding to compress.
+	isCompressed := false
+	if compressed, err := util.GzipData(data); err == nil && len(compressed)*10 < len(data)*9 {
+		data, isCompressed = compressed, true
 	}
 
-	assignResult, err := operation.Assign(context.Background(), f.GetMaster, f.GrpcDialOption, assignRequest)
+	assignResult, err := f.assignMetaLogPiece(ctx, f.metaLogAssignRequests(targetFile, len(data)))
 	if err != nil {
 		return nil, nil, fmt.Errorf("AssignVolume: %w", err)
 	}
@@ -85,7 +175,7 @@ func (f *Filer) assignAndUpload(targetFile string, data []byte) (*operation.Assi
 		UploadUrl:         targetUrl,
 		Filename:          "",
 		Cipher:            f.Cipher,
-		IsInputCompressed: false,
+		IsInputCompressed: isCompressed,
 		MimeType:          "",
 		PairMap:           nil,
 		Jwt:               assignResult.Auth,
@@ -96,7 +186,7 @@ func (f *Filer) assignAndUpload(targetFile string, data []byte) (*operation.Assi
 		return nil, nil, fmt.Errorf("upload data %s: %v", targetUrl, err)
 	}
 
-	uploadResult, err := uploader.UploadData(context.Background(), data, uploadOption)
+	uploadResult, err := uploader.UploadData(ctx, data, uploadOption)
 	if err != nil {
 		return nil, nil, fmt.Errorf("upload data %s: %v", targetUrl, err)
 	}

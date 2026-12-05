@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -27,45 +31,72 @@ func (fs *FilerServer) CacheRemoteObjectToLocalCluster(ctx context.Context, req 
 	// This benefits all clients: S3 API, filer HTTP, Hadoop, etc.
 	cacheKey := req.Directory + "/" + req.Name
 
+	// A caller's size bound is enforced on the entry it resolves, before it
+	// joins the shared download: the rejection stays with the bounded caller
+	// while allowed downloads still dedupe by path across all callers.
+	if req.MaxSize > 0 {
+		if entry, _, err := fs.fencedFindEntry(ctx, util.JoinPath(req.Directory, req.Name)); err == nil &&
+			entry.IsInRemoteOnly() && entry.Remote.RemoteSize > req.MaxSize {
+			return nil, &remoteObjectTooLargeError{path: cacheKey, size: entry.Remote.RemoteSize, limit: req.MaxSize}
+		}
+	}
+
 	// Detach from caller ctx: on failure the error path deletes every chunk
 	// already written, so cancelling mid-download loses all progress. For
 	// blobs large enough that the download outlasts the caller's timeout
 	// the retry loop never converges.
 	bgCtx := context.WithoutCancel(ctx)
 
-	// DoChan (vs Do) so the caller can bail out on ctx.Done() while the
-	// singleflight goroutine keeps caching on bgCtx; otherwise this handler
-	// goroutine stays blocked for the full download after the client is gone.
-	ch := fs.remoteCacheGroup.DoChan(cacheKey, func() (interface{}, error) {
-		return fs.doCacheRemoteObjectToLocalCluster(bgCtx, req)
-	})
+	for {
+		// DoChan (vs Do) so the caller can bail out on ctx.Done() while the
+		// singleflight goroutine keeps caching on bgCtx; otherwise this handler
+		// goroutine stays blocked for the full download after the client is gone.
+		ch := fs.remoteCacheGroup.DoChan(cacheKey, func() (interface{}, error) {
+			return fs.doCacheRemoteObjectToLocalCluster(bgCtx, req)
+		})
 
-	select {
-	case <-ctx.Done():
-		// Caller gave up; the detached cache keeps running and a later
-		// request will find the entry cached (or join the same singleflight).
-		return nil, ctx.Err()
-	case res := <-ch:
-		if res.Shared {
-			glog.V(2).Infof("CacheRemoteObjectToLocalCluster: shared result for %s", cacheKey)
-		}
-		if res.Err != nil {
-			// The sentinel would cross gRPC as codes.Unknown; make it canonical
-			// so remote callers can classify a vanished entry.
-			if errors.Is(res.Err, filer_pb.ErrNotFound) {
-				return nil, status.Error(codes.NotFound, res.Err.Error())
+		select {
+		case <-ctx.Done():
+			// Caller gave up; the detached cache keeps running and a later
+			// request will find the entry cached (or join the same singleflight).
+			return nil, ctx.Err()
+		case res := <-ch:
+			if res.Shared {
+				glog.V(2).Infof("CacheRemoteObjectToLocalCluster: shared result for %s", cacheKey)
 			}
-			return nil, res.Err
+			if res.Err != nil {
+				var tooLarge *remoteObjectTooLargeError
+				if errors.As(res.Err, &tooLarge) && (req.MaxSize == 0 || tooLarge.size <= req.MaxSize) {
+					// The shared flight ran under a co-tenant's tighter bound; this
+					// caller's own bound allows the object, so it starts a fresh
+					// flight rather than share that rejection.
+					continue
+				}
+				return nil, cacheRemoteObjectError(res.Err)
+			}
+			if res.Val == nil {
+				return nil, fmt.Errorf("unexpected nil result from singleflight")
+			}
+			resp, ok := res.Val.(*filer_pb.CacheRemoteObjectToLocalClusterResponse)
+			if !ok {
+				return nil, fmt.Errorf("unexpected result type from singleflight")
+			}
+			return resp, nil
 		}
-		if res.Val == nil {
-			return nil, fmt.Errorf("unexpected nil result from singleflight")
-		}
-		resp, ok := res.Val.(*filer_pb.CacheRemoteObjectToLocalClusterResponse)
-		if !ok {
-			return nil, fmt.Errorf("unexpected result type from singleflight")
-		}
-		return resp, nil
 	}
+}
+
+// remoteObjectTooLargeError reports that the entry a shared download resolved
+// exceeds a bound. It travels through the singleflight result, so callers
+// whose own bound permits the size retry instead of inheriting the rejection.
+type remoteObjectTooLargeError struct {
+	path  string
+	size  int64
+	limit int64
+}
+
+func (e *remoteObjectTooLargeError) Error() string {
+	return fmt.Sprintf("remote object %s is %d bytes, over the %d byte limit", e.path, e.size, e.limit)
 }
 
 // doCacheRemoteObjectToLocalCluster performs the actual caching operation.
@@ -95,9 +126,16 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 		return resp, nil
 	}
 
+	// Enforce the bound on the entry this flight downloads: the caller's
+	// pre-flight check read an entry a remote metadata refresh can replace.
+	if req.MaxSize > 0 && entry.Remote.RemoteSize > req.MaxSize {
+		return nil, &remoteObjectTooLargeError{path: string(lockPath), size: entry.Remote.RemoteSize, limit: req.MaxSize}
+	}
+
 	glog.V(1).Infof("CacheRemoteObjectToLocalCluster: caching %s/%s (remote size: %d)", req.Directory, req.Name, entry.Remote.RemoteSize)
 
-	storageConf, remoteLocation, err := fs.resolveMountedRemote(ctx, req.Directory, req.Name)
+	readDir, readName := fs.filer.RemoteReadPath(entry, req.Directory, req.Name)
+	storageConf, remoteLocation, err := fs.resolveMountedRemote(ctx, readDir, readName)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +205,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 			}
 
 			// assign one volume server
-			assignResult, err := operation.Assign(ctx, fs.filer.GetMaster, fs.grpcDialOption, assignRequest, altRequest)
+			assignResult, err := operation.Assign(ctx, fs.filer.GetMaster, fs.masterGrpcDialOption(), assignRequest, altRequest)
 			if err != nil {
 				chunksMu.Lock()
 				if fetchAndWriteErr == nil {
@@ -206,7 +244,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 			// tell filer to tell volume server to download into needles
 			assignedServerAddress := pb.NewServerAddressWithGrpcPort(assignResult.Url, assignResult.GrpcPort)
 			var etag string
-			err = operation.WithVolumeServerClient(false, assignedServerAddress, fs.grpcDialOption, func(volumeServerClient volume_server_pb.VolumeServerClient) error {
+			err = operation.WithVolumeServerClient(false, assignedServerAddress, fs.volumeGrpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 				resp, fetchErr := volumeServerClient.FetchAndWriteNeedle(context.Background(), &volume_server_pb.FetchAndWriteNeedleRequest{
 					VolumeId:            uint32(fileId.VolumeId),
 					NeedleId:            uint64(fileId.Key),
@@ -220,7 +258,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 					RemoteLocation:      remoteLocation,
 				})
 				if fetchErr != nil {
-					return fmt.Errorf("volume server %s fetchAndWrite %s: %v", assignResult.Url, remoteLocation.Path, fetchErr)
+					return fetchAndWriteError(assignResult.Url, remoteLocation.Path, fetchErr)
 				}
 				etag = resp.ETag
 				return nil
@@ -269,6 +307,15 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 		if len(chunks) > 0 {
 			fs.filer.DeleteUncommittedChunks(ctx, chunks)
 		}
+		if fs.option.RemoteCacheEvictThreshold > 0 && isRemoteCacheCapacityError(err) {
+			fileIds := make([]string, 0, len(chunks))
+			for _, chunk := range chunks {
+				fileIds = append(fileIds, chunk.GetFileIdString())
+			}
+			fs.notePendingRemoteCacheVids(fileIds)
+			go fs.reclaimRemoteCacheSpace(fs.evictCtx(), entry.Remote.RemoteSize, nil)
+		}
+		fs.pruneEntryMissingFromRemote(ctx, lockPath, entry, err)
 		return nil, err
 	}
 
@@ -279,8 +326,10 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	commitLock := fs.entryLockTable.AcquireLock("CacheRemoteObjectToLocalCluster", lockPath, util.ExclusiveLock)
 	defer fs.entryLockTable.ReleaseLock(lockPath, commitLock)
 
-	commitLogTsNs := time.Now().UnixNano()
 	current, err := fs.filer.FindEntry(ctx, lockPath)
+	// After the re-read, which can import the object from the remote and log
+	// that event itself.
+	commitLogTsNs := fs.filer.LogFenceTsNs()
 	if err != nil {
 		fs.filer.DeleteUncommittedChunks(ctx, chunks)
 		if err == filer_pb.ErrNotFound {
@@ -309,7 +358,9 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 
 	// this skips meta data log events
 
+	fs.filer.StampEntryCommitTsNs(newEntry)
 	if err := fs.filer.Store.UpdateEntry(context.Background(), newEntry); err != nil {
+		fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
 		fs.filer.DeleteUncommittedChunks(ctx, chunks)
 		return nil, err
 	}
@@ -355,4 +406,78 @@ func (fs *FilerServer) resolveMountedRemote(ctx context.Context, dir, name strin
 
 	remoteLocation := filer.MapFullPathToRemoteStorageLocation(util.FullPath(localMountedDir), remoteStorageMountedLocation, util.FullPath(dir).Child(name))
 	return storageConf, remoteLocation, nil
+}
+
+// fetchAndWriteError restores the remote's not-found sentinel from the volume
+// server's answer, so it is told apart from failures worth retrying.
+func fetchAndWriteError(volumeServer, path string, err error) error {
+	if st, ok := status.FromError(err); ok && st.Code() == codes.NotFound && strings.Contains(st.Message(), remote_storage.ErrRemoteObjectNotFound.Error()) {
+		return fmt.Errorf("volume server %s fetchAndWrite %s: %w", volumeServer, path, remote_storage.ErrRemoteObjectNotFound)
+	}
+	return fmt.Errorf("volume server %s fetchAndWrite %s: %v", volumeServer, path, err)
+}
+
+// cacheRemoteObjectError makes the not-found sentinels canonical: they would
+// cross gRPC as codes.Unknown, and remote callers classify a vanished entry or
+// remote object by codes.NotFound.
+func cacheRemoteObjectError(err error) error {
+	if errors.Is(err, filer_pb.ErrNotFound) || errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
+		return status.Error(codes.NotFound, err.Error())
+	}
+	return err
+}
+
+// pruneEntryMissingFromRemote converges the filer on the remote once the remote
+// confirms the object is gone. It removes the entry only while it is still the
+// one the failed fetch read: any write since then owns the path. The check and
+// delete run as an object transaction so they land on the path's write owner,
+// under the lock the S3 object writes take.
+func (fs *FilerServer) pruneEntryMissingFromRemote(ctx context.Context, p util.FullPath, fetched *filer.Entry, fetchErr error) bool {
+	if !errors.Is(fetchErr, remote_storage.ErrRemoteObjectNotFound) || !isPrunableRemoteEntry(fetched) {
+		return false
+	}
+	dir, name := p.DirAndName()
+	resp, err := fs.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+		LockKey:  string(p),
+		RouteKey: entryRouteKey(p),
+		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+			ExpectedEntry: fetched.ToProtoEntry(),
+		}}},
+		Mutations: []*filer_pb.ObjectMutation{{
+			Type:             filer_pb.ObjectMutation_DELETE,
+			Directory:        dir,
+			Name:             name,
+			KeepRemoteObject: true,
+		}},
+	})
+	if err != nil {
+		glog.WarningfCtx(ctx, "prune %s missing from remote: %v", p, err)
+		return false
+	}
+	if resp.Error != "" {
+		if resp.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+			glog.WarningfCtx(ctx, "prune %s missing from remote: %s", p, resp.Error)
+		}
+		return false
+	}
+	glog.V(0).InfofCtx(ctx, "pruned %s: its remote object no longer exists", p)
+	return true
+}
+
+// isPrunableRemoteEntry admits only a file whose content lives solely on the
+// remote. Version entries are left alone because their parent's latest-version
+// pointer would dangle, and locked objects because pruning would bypass the
+// lock.
+func isPrunableRemoteEntry(entry *filer.Entry) bool {
+	if entry == nil || entry.IsDirectory() || !entry.IsInRemoteOnly() {
+		return false
+	}
+	if len(entry.Content) > 0 || len(entry.HardLinkId) > 0 {
+		return false
+	}
+	if dir, _ := entry.FullPath.DirAndName(); strings.HasSuffix(dir, s3_constants.VersionsFolder) {
+		return false
+	}
+	return !s3_objectlock.EntryHasActiveLock(entry.ToProtoEntry(), time.Now())
 }

@@ -4,17 +4,25 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 var RetryWaitTime = 6 * time.Second
+
+// ErrLockContended marks a lock acquisition abandoned instead of waited on —
+// the caller already holds other locks and cannot queue without inverting
+// their order. The holder's write settles the contested state, so callers
+// treat it as transient and retry.
+var ErrLockContended = errors.New("a local write holds the entry lock")
 
 // transientErrorMessages are substrings of failures that a later attempt is
 // likely to get past: connection resets, timeouts, and the throttling or
@@ -39,6 +47,9 @@ var transientErrorMessages = []string{
 	"requesttimeout",
 	"slowdown",
 	"throttling",
+	"ratelimitexceeded",
+	"rate limit",
+	"too many requests",
 	"internalerror",
 	"resourceexhausted",
 	"unavailable",
@@ -81,6 +92,9 @@ func IsTransientError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, ErrLockContended) {
+		return true
+	}
 	if errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) ||
@@ -92,6 +106,9 @@ func IsTransientError(err error) bool {
 		return true
 	}
 	if st, ok := ServerStatus(err); ok {
+		if st.Code() == codes.Canceled {
+			return strings.Contains(st.Message(), "the client connection is closing")
+		}
 		return st.Code() == codes.Unavailable || st.Code() == codes.ResourceExhausted ||
 			IsTransientErrorMessage(st.Message())
 	}
@@ -231,11 +248,12 @@ func RetryWithBackoff(ctx context.Context, name string, maxDuration time.Duratio
 		if sleepTime > maxWaitTime {
 			sleepTime = maxWaitTime
 		}
+		sleepTime = shortenStep(sleepTime, err, retryHintSlack())
 		if sleepTime > remaining {
 			sleepTime = remaining
 		}
 		glog.V(1).Infof("retry %s: retrying in %v: %v", name, sleepTime, err)
-		timer := time.NewTimer(sleepTime)
+		timer := retryBackoffTimer(sleepTime)
 		select {
 		case <-ctx.Done():
 			if !timer.Stop() {
@@ -249,6 +267,40 @@ func RetryWithBackoff(ctx context.Context, name string, maxDuration time.Duratio
 			waitTime = maxWaitTime
 		}
 	}
+}
+
+var retryBackoffTimer = time.NewTimer
+
+// retryHintSlack lands a hinted retry just after the server is ready, jittered
+// so clients refused together do not retry together.
+func retryHintSlack() time.Duration {
+	return 50*time.Millisecond + rand.N(250*time.Millisecond+1)
+}
+
+// shortenStep returns hint plus slack when that is shorter than step.
+// hint < step-slack, not hint+slack < step, so a huge hint cannot overflow.
+func shortenStep(step time.Duration, err error, slack time.Duration) time.Duration {
+	if hint, ok := serverRetryDelay(err); ok && hint < step-slack {
+		return hint + slack
+	}
+	return step
+}
+
+// serverRetryDelay returns a valid, positive gRPC RetryInfo delay; anything
+// else would let a misbehaving server turn the backoff into tight polling.
+func serverRetryDelay(err error) (time.Duration, bool) {
+	st, ok := ServerStatus(err)
+	if !ok {
+		return 0, false
+	}
+	for _, d := range st.Details() {
+		if ri, ok := d.(*errdetails.RetryInfo); ok && ri.GetRetryDelay().CheckValid() == nil {
+			if delay := ri.GetRetryDelay().AsDuration(); delay > 0 {
+				return delay, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // Nvl return the first non-empty string

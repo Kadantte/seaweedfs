@@ -2,6 +2,7 @@ package iceberg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -59,7 +61,7 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 		DisplayName:       "Iceberg Maintenance",
 		Description:       "Automated maintenance for Iceberg tables: data compaction, delete-file rewrite, snapshot expiration, orphan removal, and manifest rewriting",
 		Icon:              "fas fa-snowflake",
-		DescriptorVersion: 1,
+		DescriptorVersion: 2,
 		AdminConfigForm: &plugin_pb.ConfigForm{
 			FormId:      "iceberg-maintenance-admin",
 			Title:       "Iceberg Maintenance Admin Config",
@@ -185,12 +187,74 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TOGGLE,
 						},
 						{
+							Name:        "delete_ratio_threshold_percent",
+							Label:       "Delete Ratio Threshold (%)",
+							Description: "A data file whose deletion vector deletes at least this share of its rows is rewritten with its deletes applied, alone if need be, whatever Min Input Files says; a file with every row deleted is dropped without being read. 0 turns this off.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+							MaxValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 100}},
+						},
+						{
 							Name:        "rewrite_strategy",
 							Label:       "Rewrite Strategy",
 							Description: "binpack keeps the existing row order; sort rewrites each compaction bin using the Iceberg table sort order; auto sorts tables that declare one and bin-packs the rest.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_STRING,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TEXT,
 							Placeholder: "binpack or sort",
+						},
+						{
+							Name:        "sort_buffer_rows",
+							Label:       "Sort Buffer Rows",
+							Description: "Rows a sorted rewrite holds in memory before spilling a sorted run to disk. The writer merges at most 32K runs, so this also bounds how many rows one output file can hold.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: minSortBufferRows}},
+						},
+						{
+							Name:        "sort_spill_dir",
+							Label:       "Sort Spill Directory",
+							Description: "Directory holding a sorted rewrite's temporary runs. Empty uses the system temp directory.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_STRING,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TEXT,
+						},
+						{
+							Name:        "row_group_size_mb",
+							Label:       "Row Group Size (MB)",
+							Description: "Approximate size of one row group in a compacted file, for tables that set no write.parquet.row-group-size-bytes (the table property wins). Zero = Iceberg's default, 128 MB. A spatially ordered rewrite targets Spatial Row Group Size instead, which this only caps.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+						},
+						{
+							Name:        "spatial_clustering",
+							Label:       "Spatial Clustering",
+							Description: "Write a format-version 3 table with one geometry column and no declared sort order in the Hilbert order of its geometries, so readers skip files and row groups by location. The table property seaweedfs.compaction.spatial-column names the column when there are several, or opts the table out with none. Off by default.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_BOOL,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TOGGLE,
+						},
+						{
+							Name:        "spatial_hold_open_partitions",
+							Label:       "Hold Open Time Partitions",
+							Description: "With spatial clustering, leave a day or hour partition in the order it was written until it has closed (plus the grace below), then order it in space: a spatially ordered partition answers area queries, a time-ordered one the newest rows, which is what an open partition is asked for.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_BOOL,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_TOGGLE,
+						},
+						{
+							Name:        "spatial_open_partition_grace_minutes",
+							Label:       "Open Partition Grace (minutes)",
+							Description: "How long after a day or hour partition ends its spatial rewrite waits for late rows.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+						},
+						{
+							Name:        "spatial_row_group_size_mb",
+							Label:       "Spatial Row Group Size (MB)",
+							Description: "Approximate compressed size of one row group of a spatially ordered file; Row Group Size above, or the table property write.parquet.row-group-size-bytes, caps it. Small row groups are what a spatial filter skips.",
+							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
+							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
+							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 1}},
 						},
 						{
 							Name:        "sort_max_input_mb",
@@ -311,23 +375,31 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 				},
 			},
 			DefaultValues: map[string]*plugin_pb.ConfigValue{
-				"target_file_size_mb":           {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultTargetFileSizeMB}},
-				"min_input_files":               {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinInputFiles}},
-				"delete_target_file_size_mb":    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteTargetFileSizeMB}},
-				"delete_min_input_files":        {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMinInputFiles}},
-				"delete_max_file_group_size_mb": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxGroupSizeMB}},
-				"delete_max_output_files":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxOutputFiles}},
-				"min_manifests_to_rewrite":      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinManifestsToRewrite}},
-				"snapshot_retention_hours":      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSnapshotRetentionHours}},
-				"max_snapshots_to_keep":         {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxSnapshotsToKeep}},
-				"orphan_older_than_hours":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultOrphanOlderThanHours}},
-				"max_commit_retries":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxCommitRetries}},
-				"operations":                    {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultOperations}},
-				"apply_deletes":                 {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
-				"table_properties_override":     {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
-				"rewrite_strategy":              {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultRewriteStrategy}},
-				"sort_max_input_mb":             {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
-				"where":                         {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
+				"target_file_size_mb":                  {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultTargetFileSizeMB}},
+				"min_input_files":                      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinInputFiles}},
+				"delete_ratio_threshold_percent":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteRatioThresholdPercent}},
+				"delete_target_file_size_mb":           {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteTargetFileSizeMB}},
+				"delete_min_input_files":               {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMinInputFiles}},
+				"delete_max_file_group_size_mb":        {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxGroupSizeMB}},
+				"delete_max_output_files":              {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxOutputFiles}},
+				"min_manifests_to_rewrite":             {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinManifestsToRewrite}},
+				"snapshot_retention_hours":             {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSnapshotRetentionHours}},
+				"max_snapshots_to_keep":                {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxSnapshotsToKeep}},
+				"orphan_older_than_hours":              {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultOrphanOlderThanHours}},
+				"max_commit_retries":                   {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxCommitRetries}},
+				"operations":                           {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultOperations}},
+				"apply_deletes":                        {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
+				"table_properties_override":            {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
+				"rewrite_strategy":                     {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultRewriteStrategy}},
+				"sort_max_input_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+				"sort_buffer_rows":                     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSortBufferRows}},
+				"sort_spill_dir":                       {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
+				"row_group_size_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+				"spatial_clustering":                   {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: false}},
+				"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
+				"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
+				"spatial_open_partition_grace_minutes": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialOpenPartitionGraceMinutes}},
+				"where":                                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
 			},
 		},
 		AdminRuntimeDefaults: &plugin_pb.AdminRuntimeDefaults{
@@ -343,22 +415,30 @@ func (h *Handler) Descriptor() *plugin_pb.JobTypeDescriptor {
 			ExecutionTimeoutSeconds:       3600,
 		},
 		WorkerDefaultValues: map[string]*plugin_pb.ConfigValue{
-			"target_file_size_mb":           {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultTargetFileSizeMB}},
-			"min_input_files":               {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinInputFiles}},
-			"delete_target_file_size_mb":    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteTargetFileSizeMB}},
-			"delete_min_input_files":        {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMinInputFiles}},
-			"delete_max_file_group_size_mb": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxGroupSizeMB}},
-			"delete_max_output_files":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxOutputFiles}},
-			"snapshot_retention_hours":      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSnapshotRetentionHours}},
-			"max_snapshots_to_keep":         {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxSnapshotsToKeep}},
-			"orphan_older_than_hours":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultOrphanOlderThanHours}},
-			"max_commit_retries":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxCommitRetries}},
-			"operations":                    {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultOperations}},
-			"apply_deletes":                 {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
-			"table_properties_override":     {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
-			"rewrite_strategy":              {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultRewriteStrategy}},
-			"sort_max_input_mb":             {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
-			"where":                         {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
+			"target_file_size_mb":                  {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultTargetFileSizeMB}},
+			"min_input_files":                      {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMinInputFiles}},
+			"delete_ratio_threshold_percent":       {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteRatioThresholdPercent}},
+			"delete_target_file_size_mb":           {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteTargetFileSizeMB}},
+			"delete_min_input_files":               {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMinInputFiles}},
+			"delete_max_file_group_size_mb":        {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxGroupSizeMB}},
+			"delete_max_output_files":              {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultDeleteMaxOutputFiles}},
+			"snapshot_retention_hours":             {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSnapshotRetentionHours}},
+			"max_snapshots_to_keep":                {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxSnapshotsToKeep}},
+			"orphan_older_than_hours":              {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultOrphanOlderThanHours}},
+			"max_commit_retries":                   {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultMaxCommitRetries}},
+			"operations":                           {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultOperations}},
+			"apply_deletes":                        {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
+			"table_properties_override":            {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
+			"rewrite_strategy":                     {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: defaultRewriteStrategy}},
+			"sort_max_input_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+			"sort_buffer_rows":                     {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSortBufferRows}},
+			"sort_spill_dir":                       {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
+			"row_group_size_mb":                    {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+			"spatial_clustering":                   {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: false}},
+			"spatial_row_group_size_mb":            {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialRowGroupSizeMB}},
+			"spatial_hold_open_partitions":         {Kind: &plugin_pb.ConfigValue_BoolValue{BoolValue: true}},
+			"spatial_open_partition_grace_minutes": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: defaultSpatialOpenPartitionGraceMinutes}},
+			"where":                                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: ""}},
 		},
 	}
 }
@@ -413,7 +493,7 @@ func (h *Handler) Detect(ctx context.Context, request *plugin_pb.RunDetectionReq
 		return fmt.Errorf("connect to filer: %w", err)
 	}
 	defer conn.Close()
-	filerClient := filer_pb.NewSeaweedFilerClient(conn)
+	filerClient := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
 
 	maxResults := int(request.MaxResults)
 	scanLimit := maxResults
@@ -526,7 +606,7 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 		return fmt.Errorf("connect to filer %s: %w", filerGrpcAddress, err)
 	}
 	defer conn.Close()
-	filerClient := filer_pb.NewSeaweedFilerClient(conn)
+	filerClient := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
 
 	// Resolve once for the whole job: compaction commits new metadata as it
 	// runs, and a job should not change settings halfway through. Both reads
@@ -583,28 +663,36 @@ func (h *Handler) Execute(ctx context.Context, request *plugin_pb.ExecuteJobRequ
 		var opErr error
 		var opMetrics map[string]int64
 
-		switch op {
-		case "compact":
-			opResult, opMetrics, opErr = h.compactDataFiles(ctx, filerClient, bucketName, tablePath, workerConfig, func(binIdx, totalBins int) {
-				binProgress := progress + float64(binIdx+1)/float64(totalBins)*(100.0/float64(totalOps))
-				_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
-					JobId:           request.Job.JobId,
-					JobType:         canonicalJobType,
-					State:           plugin_pb.JobState_JOB_STATE_RUNNING,
-					ProgressPercent: binProgress,
-					Stage:           fmt.Sprintf("compact bin %d/%d", binIdx+1, totalBins),
-					Message:         fmt.Sprintf("compacting bin %d of %d", binIdx+1, totalBins),
+		// A panic in an operation (a row decoder on a corrupt page) fails that
+		// operation for this table instead of ending the worker process.
+		opResult, opMetrics, opErr = func() (res string, metrics map[string]int64, err error) {
+			defer recoverRead(&err, fmt.Sprintf("%s on %s/%s", op, bucketName, tablePath))
+			switch op {
+			case "compact":
+				return h.compactDataFiles(ctx, filerClient, bucketName, tablePath, workerConfig, func(binIdx, totalBins int) {
+					binProgress := progress + float64(binIdx+1)/float64(totalBins)*(100.0/float64(totalOps))
+					_ = sender.SendProgress(&plugin_pb.JobProgressUpdate{
+						JobId:           request.Job.JobId,
+						JobType:         canonicalJobType,
+						State:           plugin_pb.JobState_JOB_STATE_RUNNING,
+						ProgressPercent: binProgress,
+						Stage:           fmt.Sprintf("compact bin %d/%d", binIdx+1, totalBins),
+						Message:         fmt.Sprintf("compacting bin %d of %d", binIdx+1, totalBins),
+					})
 				})
-			})
-		case "rewrite_position_delete_files":
-			opResult, opMetrics, opErr = h.rewritePositionDeleteFiles(ctx, filerClient, bucketName, tablePath, workerConfig)
-		case "expire_snapshots":
-			opResult, opMetrics, opErr = h.expireSnapshots(ctx, filerClient, bucketName, tablePath, workerConfig)
-		case "remove_orphans":
-			opResult, opMetrics, opErr = h.removeOrphans(ctx, filerClient, bucketName, tablePath, workerConfig)
-		case "rewrite_manifests":
-			opResult, opMetrics, opErr = h.rewriteManifests(ctx, filerClient, bucketName, tablePath, workerConfig)
-		default:
+			case "rewrite_position_delete_files":
+				return h.rewritePositionDeleteFiles(ctx, filerClient, bucketName, tablePath, workerConfig)
+			case "expire_snapshots":
+				return h.expireSnapshots(ctx, filerClient, bucketName, tablePath, workerConfig)
+			case "remove_orphans":
+				return h.removeOrphans(ctx, filerClient, bucketName, tablePath, workerConfig)
+			case "rewrite_manifests":
+				return h.rewriteManifests(ctx, filerClient, bucketName, tablePath, workerConfig)
+			default:
+				return "", nil, errUnknownOperation
+			}
+		}()
+		if errors.Is(opErr, errUnknownOperation) {
 			glog.Warningf("unknown maintenance operation: %s", op)
 			continue
 		}
@@ -689,7 +777,7 @@ func (h *Handler) dialFiler(ctx context.Context, grpcAddress string) (*grpc.Clie
 		return nil, err
 	}
 
-	client := filer_pb.NewSeaweedFilerClient(conn)
+	client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(conn, security.FilerAdminToken))
 	if _, err := client.Ping(opCtx, &filer_pb.PingRequest{}); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -718,3 +806,6 @@ func (h *Handler) connectToFiler(ctx context.Context, grpcAddresses []string) (s
 
 // Ensure Handler implements JobHandler.
 var _ pluginworker.JobHandler = (*Handler)(nil)
+
+// errUnknownOperation is returned for a maintenance operation Execute does not know.
+var errUnknownOperation = errors.New("unknown maintenance operation")

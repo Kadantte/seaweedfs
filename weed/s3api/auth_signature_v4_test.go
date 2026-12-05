@@ -6,10 +6,15 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
@@ -670,10 +675,153 @@ func TestExtractSignedHeadersCase(t *testing.T) {
 			if errCode != s3err.ErrNone {
 				t.Fatalf("extractSignedHeaders failed: %v", errCode)
 			}
-			actual := getCanonicalHeaders(extracted)
+			actual := getCanonicalHeaders(extracted, signV4TrimAll)
 			if actual != tt.expected {
 				t.Errorf("%s: expected %q, got %q", tt.name, tt.expected, actual)
 			}
 		})
+	}
+}
+
+// A client may sign content-length even when the request carries no body
+// (aws-cli's checksum HEAD does). The Go server strips the header into
+// r.ContentLength, so extraction rebuilds it rather than dropping it.
+func TestExtractSignedHeadersContentLength(t *testing.T) {
+	r, _ := http.NewRequest("HEAD", "http://bucket.domain.com/bucket/key", nil)
+	r.Host = "bucket.domain.com"
+	r.ContentLength = 0
+	extracted, errCode := extractSignedHeaders([]string{"host", "content-length"}, r, "")
+	if errCode != s3err.ErrNone {
+		t.Fatalf("extractSignedHeaders failed: %v", errCode)
+	}
+	if got := getCanonicalHeaders(extracted, signV4TrimAll); got != "content-length:0\nhost:bucket.domain.com\n" {
+		t.Fatalf("unexpected canonical headers %q", got)
+	}
+}
+
+// A router that internally rewrites the request path (the Iceberg catalog
+// collapses a doubled /v1 prefix) must still verify the signature against
+// the path the client signed, which is kept in the request context.
+func TestVerifyV4SignatureUsesOriginalRequestPath(t *testing.T) {
+	iam := &IdentityAccessManagement{
+		hashes:       make(map[string]*sync.Pool),
+		hashCounters: make(map[string]*int32),
+	}
+	_ = iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{
+				Name: "someone",
+				Credentials: []*iam_pb.Credential{
+					{
+						AccessKey: "access_key_1",
+						SecretKey: "secret_key_1",
+					},
+				},
+				Actions: []string{"Admin", "Read", "Write"},
+			},
+		},
+	})
+
+	req := mustNewSignedRequest(http.MethodGet, "http://127.0.0.1:9000/v1/v1/bucket/namespaces", 0, nil, t)
+
+	// Simulate the rewrite: the routed path is collapsed while the signature
+	// still covers the doubled path the client sent.
+	rewritten := req.Clone(req.Context())
+	rewritten.URL.Path = "/v1/bucket/namespaces"
+	if _, errCode := iam.reqSignatureV4Verify(rewritten); errCode == s3err.ErrNone {
+		t.Fatal("rewritten request verified without the original path; expected a signature mismatch")
+	}
+
+	rewritten = rewritten.WithContext(s3_constants.SetOriginalRequestPathInContext(rewritten.Context(), "/v1/v1/bucket/namespaces"))
+	if _, errCode := iam.reqSignatureV4Verify(rewritten); errCode != s3err.ErrNone {
+		t.Fatalf("signed request rejected after path rewrite: %d", errCode)
+	}
+}
+
+// TestSignatureV4WithForwardedPrefixUnicodeKey guards against a signature
+// mismatch when an object key contains non-ASCII characters and the request is
+// received through a trusted reverse proxy that strips a path prefix. The
+// client signs the single percent-encoded path including the prefix, so the
+// server must decode the forwarded (already encoded) path before re-encoding it
+// together with the prefix.
+func TestSignatureV4WithForwardedPrefixUnicodeKey(t *testing.T) {
+	iam := newTestIAMWithTrustedProxy()
+
+	bucket := "test-bucket"
+	key := "たあいまd·.jpg"
+
+	// The proxy strips the X-Forwarded-Prefix and forwards the percent-encoded
+	// object path (the server sees the encoded form, not the raw Unicode key).
+	r, err := newTestRequest("GET", "https://example.com/"+bucket+"/"+url.PathEscape(key), 0, nil)
+	if err != nil {
+		t.Fatalf("failed to create test request: %v", err)
+	}
+
+	r.Header.Set("X-Forwarded-Prefix", "/s3")
+	r.Header.Set("Host", "example.com")
+	r.RemoteAddr = "10.0.0.1:1234"
+
+	// The client signs the full URL path including the prefix, using the single
+	// percent-encoded form of the Unicode key.
+	signV4WithPath(r, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "/s3/"+bucket+"/"+key)
+
+	if _, _, errCode := iam.doesSignatureMatch(r); errCode != s3err.ErrNone {
+		t.Fatalf("signature verification failed for unicode key behind forwarded prefix: code %d", int(errCode))
+	}
+}
+
+func TestSignV4TrimAll(t *testing.T) {
+	tests := []struct {
+		in, sdkGoV2, sdkJava, botocore string
+	}{
+		{"  a   b  ", "a b", "a b", "a b"},
+		{"plain", "plain", "plain", "plain"},
+		{"tab\tkept", "tab\tkept", "tab kept", "tab kept"},
+		{"at 2.20.09\u202fPM.png", "at 2.20.09\u202fPM.png", "at 2.20.09\u202fPM.png", "at 2.20.09 PM.png"},
+		{"news\u00a0| headline.txt", "news\u00a0| headline.txt", "news\u00a0| headline.txt", "news | headline.txt"},
+		{" report.txt\u00a0 ", "report.txt", "report.txt\u00a0", "report.txt"},
+		{"at 2.20.09\u202fPM\tcopy.png", "at 2.20.09\u202fPM\tcopy.png", "at 2.20.09\u202fPM copy.png", "at 2.20.09 PM copy.png"},
+	}
+	for _, tt := range tests {
+		if got := signV4TrimAll(tt.in); got != tt.sdkGoV2 {
+			t.Errorf("signV4TrimAll(%q) = %q, want %q", tt.in, got, tt.sdkGoV2)
+		}
+		if got := signV4TrimAllASCIIWhitespace(tt.in); got != tt.sdkJava {
+			t.Errorf("signV4TrimAllASCIIWhitespace(%q) = %q, want %q", tt.in, got, tt.sdkJava)
+		}
+		if got := signV4TrimAllWhitespace(tt.in); got != tt.botocore {
+			t.Errorf("signV4TrimAllWhitespace(%q) = %q, want %q", tt.in, got, tt.botocore)
+		}
+	}
+}
+
+func TestCalculateAndVerifySignatureTrimVariants(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("Host", "bucket.domain.com")
+	headers.Set("X-Amz-Meta-Filename", "at 2.20.09\u202fPM\tcopy.png")
+	date := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	const secret, payload = "secret", "UNSIGNED-PAYLOAD"
+	scope := getScope(date, "us-east-1", "s3")
+	signingKey := getSigningKey(secret, date.Format(yyyymmdd), "us-east-1", "s3")
+
+	for name, trim := range map[string]func(string) string{
+		"sdk-go-v2":   signV4TrimAll,
+		"sdk-java-v2": signV4TrimAllASCIIWhitespace,
+		"botocore":    signV4TrimAllWhitespace,
+	} {
+		t.Run(name, func(t *testing.T) {
+			canonical := getCanonicalRequest(headers, payload, "", "/bucket/key", http.MethodPut, trim)
+			signature := getSignature(signingKey, getStringToSign(canonical, date, scope))
+			authInfo := &v4AuthInfo{HashedPayload: payload, Date: date, Scope: scope, Region: "us-east-1", Service: "s3", Signature: signature}
+			got, errCode := calculateAndVerifySignature(secret, http.MethodPut, "/bucket/key", "", headers, authInfo)
+			if errCode != s3err.ErrNone || got != signature {
+				t.Fatalf("got %q, %v; want %q", got, errCode, signature)
+			}
+		})
+	}
+
+	authInfo := &v4AuthInfo{HashedPayload: payload, Date: date, Scope: scope, Region: "us-east-1", Service: "s3", Signature: strings.Repeat("0", 64)}
+	if _, errCode := calculateAndVerifySignature(secret, http.MethodPut, "/bucket/key", "", headers, authInfo); errCode != s3err.ErrSignatureDoesNotMatch {
+		t.Fatalf("wrong signature: got %v, want ErrSignatureDoesNotMatch", errCode)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 
@@ -75,6 +76,19 @@ func tableLocationFromMetadataLocation(metadataLocation string) string {
 	return trimmed
 }
 
+// tableLocation is where the table GetTable answered for keeps its files: the
+// directory of its metadata, else the one assigned when it was created
+// without a location, else its name path.
+func tableLocation(getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) string {
+	if location := tableLocationFromMetadataLocation(getResp.MetadataLocation); location != "" {
+		return location
+	}
+	if location := strings.TrimSuffix(getResp.WarehouseLocation, "/"); location != "" {
+		return location
+	}
+	return fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+}
+
 // accessDelegationHeader is how a client asks the catalog to hand back storage
 // credentials along with the table metadata.
 const accessDelegationHeader = "X-Iceberg-Access-Delegation"
@@ -95,12 +109,97 @@ func wantsVendedCredentials(r *http.Request) bool {
 	return false
 }
 
+// credentialDurationHeader lets a client that asks for vended credentials ask
+// for a session shorter than the catalog's configured lifetime, as
+// DurationSeconds does for AWS STS and Lake Formation's temporary credentials.
+// The Iceberg REST spec has no parameter for it.
+const credentialDurationHeader = "X-SeaweedFS-Credential-Duration-Seconds"
+
+// maxCredentialDurationDigits bounds the header's length: anything longer is
+// far past any session lifetime and is ignored rather than parsed.
+const maxCredentialDurationDigits = 9
+
+// requestedCredentialDuration returns the session lifetime the client asked
+// for in credentialDurationHeader, or 0 when it asked for none: a missing,
+// malformed, zero, signed or overlong value is ignored (no error), so a client
+// that never sends the header sees no change. The vendor caps it at the
+// configured lifetime and raises it to its floor.
+func requestedCredentialDuration(r *http.Request) int64 {
+	if r == nil {
+		return 0
+	}
+	value := strings.TrimSpace(r.Header.Get(credentialDurationHeader))
+	if value == "" || len(value) > maxCredentialDurationDigits {
+		return 0
+	}
+	for _, c := range value {
+		if c < '0' || c > '9' {
+			return 0
+		}
+	}
+	// At most 9 digits: ParseInt cannot fail, and "0", "000" mean nothing.
+	seconds, _ := strconv.ParseInt(value, 10, 64)
+	return seconds
+}
+
 // writeLoadResult writes a table or view load response. The FileIO config it
-// carries depends on the delegation the client asked for, so a cache between
-// us and the client must key on that header and not on the URL alone.
+// carries depends on the delegation and the session lifetime the client asked
+// for, so a cache between us and the client must key on those headers and not
+// on the URL alone. A response that carries vended credentials must not be
+// stored by any cache at all (Cache-Control: no-store, as for the OAuth token
+// response).
 func writeLoadResult(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Vary", accessDelegationHeader)
+	w.Header().Set("Vary", accessDelegationHeader+", "+credentialDurationHeader)
+	if carriesCredentials(v) {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if result, ok := v.(LoadTableResult); ok {
+		// json.Marshal would compact MarshalJSON's output once more; encoding
+		// before the status is sent makes a failure a 500.
+		data, err := result.MarshalJSON()
+		if err != nil {
+			glog.Errorf("Iceberg: failed to encode response: %v", err)
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to encode table metadata")
+			return
+		}
+		writeJSONBytes(w, status, data)
+		return
+	}
 	writeJSON(w, status, v)
+}
+
+// carriesCredentials reports whether a load response holds vended
+// credentials, in storage-credentials or in its FileIO config.
+func carriesCredentials(v interface{}) bool {
+	var config iceberg.Properties
+	switch result := v.(type) {
+	case LoadTableResult:
+		if len(result.StorageCredentials) > 0 {
+			return true
+		}
+		config = result.Config
+	case *LoadTableResult:
+		if result == nil {
+			return false
+		}
+		if len(result.StorageCredentials) > 0 {
+			return true
+		}
+		config = result.Config
+	case ViewResponse:
+		config = result.Config
+	case *ViewResponse:
+		if result == nil {
+			return false
+		}
+		config = result.Config
+	}
+	for _, key := range []string{"s3.access-key-id", "s3.secret-access-key", "s3.session-token"} {
+		if config[key] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // writeJSON writes a JSON response.
@@ -115,6 +214,13 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 		}
 		w.Write(data)
 	}
+}
+
+// writeJSONBytes writes an already encoded JSON response.
+func writeJSONBytes(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(data)
 }
 
 // writeError writes an Iceberg error response.
@@ -158,7 +264,9 @@ func nameValidationError(err error) bool {
 // errors (400) and must carry the reason -- a variant field without
 // format-version 3 otherwise reads as a bare 500 with "variant is not supported
 // until v3" only in the log. Anything else is a server fault (500).
-func writeManagerError(w http.ResponseWriter, err error) {
+// classifyManagerError maps a storage-layer error to the HTTP status, the
+// Iceberg error type and the message the catalog answers with.
+func classifyManagerError(err error) (int, string, string) {
 	switch {
 	case nameValidationError(err),
 		errors.Is(err, iceberg.ErrInvalidSchema),
@@ -166,8 +274,7 @@ func writeManagerError(w http.ResponseWriter, err error) {
 		errors.Is(err, iceberg.ErrInvalidTypeString),
 		errors.Is(err, iceberg.ErrInvalidTransform),
 		errors.Is(err, iceberg.ErrInvalidArgument):
-		writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
-		return
+		return http.StatusBadRequest, "BadRequestException", err.Error()
 	}
 	// Storage-layer failures are mostly the client's, not the server's. Reporting
 	// a missing namespace or a name conflict as a 500 makes the catalog look
@@ -179,31 +286,55 @@ func writeManagerError(w http.ResponseWriter, err error) {
 			// The storage-layer message names the resolved bucket, which for a
 			// client that sent no warehouse at all is the default one it never
 			// asked for, so say how to select a real table bucket.
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException",
-				fmt.Sprintf("%s: each table bucket is a separate catalog, select one with warehouse=s3://<table-bucket>/ or /v1/<table-bucket>/", tableErr.Message))
+			return http.StatusNotFound, "NoSuchNamespaceException",
+				fmt.Sprintf("%s: each table bucket is a separate catalog, select one with warehouse=s3://<table-bucket>/ or /v1/<table-bucket>/", tableErr.Message)
 		case s3tables.ErrCodeNoSuchNamespace:
-			writeError(w, http.StatusNotFound, "NoSuchNamespaceException", tableErr.Message)
+			return http.StatusNotFound, "NoSuchNamespaceException", tableErr.Message
 		case s3tables.ErrCodeNoSuchTable:
-			writeError(w, http.StatusNotFound, "NoSuchTableException", tableErr.Message)
+			return http.StatusNotFound, "NoSuchTableException", tableErr.Message
 		case s3tables.ErrCodeNoSuchView:
-			writeError(w, http.StatusNotFound, "NoSuchViewException", tableErr.Message)
+			return http.StatusNotFound, "NoSuchViewException", tableErr.Message
 		case s3tables.ErrCodeNamespaceAlreadyExists, s3tables.ErrCodeBucketAlreadyExists,
 			s3tables.ErrCodeTableAlreadyExists, s3tables.ErrCodeViewAlreadyExists:
-			writeError(w, http.StatusConflict, "AlreadyExistsException", tableErr.Message)
+			return http.StatusConflict, "AlreadyExistsException", tableErr.Message
 		case s3tables.ErrCodeNamespaceNotEmpty, s3tables.ErrCodeBucketNotEmpty:
-			writeError(w, http.StatusConflict, "AlreadyExistsException", tableErr.Message)
+			return http.StatusConflict, "AlreadyExistsException", tableErr.Message
 		case s3tables.ErrCodeConflict:
-			writeError(w, http.StatusConflict, "CommitFailedException", tableErr.Message)
+			return http.StatusConflict, "CommitFailedException", tableErr.Message
 		case s3tables.ErrCodeAccessDenied:
-			writeError(w, http.StatusForbidden, "ForbiddenException", tableErr.Message)
+			return http.StatusForbidden, "ForbiddenException", tableErr.Message
 		case s3tables.ErrCodeInvalidRequest, s3tables.ErrCodeInvalidIcebergLayout:
-			writeError(w, http.StatusBadRequest, "BadRequestException", tableErr.Message)
-		default:
-			writeError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+			return http.StatusBadRequest, "BadRequestException", tableErr.Message
 		}
+	}
+	return http.StatusInternalServerError, "InternalServerError", err.Error()
+}
+
+func writeManagerError(w http.ResponseWriter, err error) {
+	reqErr := managerRequestError(err)
+	writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+}
+
+// managerRequestError is the answer classifyManagerError gives err.
+func managerRequestError(err error) *icebergRequestError {
+	status, typ, msg := classifyManagerError(err)
+	return &icebergRequestError{status, typ, msg}
+}
+
+// A storage-layer error the catalog answers with a 4xx (access denied, not
+// found, already exists, not empty, a conflict) is the API refusing a request
+// as intended, not a server fault; it is logged at V(1). A 5xx stays at ERROR.
+var (
+	logManagerRefusal = func(format string, args ...interface{}) { glog.V(1).Infof(format, args...) }
+	logManagerFault   = glog.Errorf
+)
+
+func logManagerError(op string, err error) {
+	if status, _, _ := classifyManagerError(err); status >= 400 && status < 500 {
+		logManagerRefusal("Iceberg: %s refused (%d): %v", op, status, err)
 		return
 	}
-	writeError(w, http.StatusInternalServerError, "InternalServerError", err.Error())
+	logManagerFault("Iceberg: %s error: %v", op, err)
 }
 
 // resolveWarehouseBucket maps a client-supplied warehouse value to a table

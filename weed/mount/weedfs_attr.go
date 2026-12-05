@@ -3,10 +3,14 @@ package mount
 import (
 	"context"
 	"os"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -24,7 +28,9 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	}
 
 	inode := input.NodeId
-	path, fh, entry, status := wfs.maybeReadEntry(inode)
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
+	path, fh, entry, status := wfs.maybeReadEntry(ctx, inode)
 	if status != fuse.OK {
 		return status
 	}
@@ -63,23 +69,61 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		return fuse.Status(syscall.ENOSPC)
 	}
 
-	path, fh, entry, status := wfs.maybeReadEntry(input.NodeId)
+	ctx, cancelFunc := ctxFromCancel(cancel)
+	defer cancelFunc()
+	path, fh, entry, status := wfs.maybeReadEntry(ctx, input.NodeId)
 	if status != fuse.OK || entry == nil {
 		return status
+	}
+	if input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
+		var unlock func()
+		if path, fh, entry, unlock, status = wfs.lockNodePublication(ctx, input.NodeId, path, fh, entry); status != fuse.OK || entry == nil {
+			return status
+		}
+		defer unlock()
+	}
+	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
+		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
+			return wfs.applySetAttr(path, input, next)
+		}, func(live, acked *filer_pb.Entry) {
+			retainSetAttr(input, live, acked)
+		})
+		if status != fuse.OK {
+			return status
+		}
+		if atime, ok := input.GetATime(); ok {
+			wfs.setAtime(input.NodeId, atime)
+		}
+		out.AttrValid = wfs.attrValidSec
+		wfs.setAttrByPbEntry(&out.Attr, input.NodeId, entry, true)
+		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
+		return fuse.OK
 	}
 	if size, ok := input.GetSize(); ok && fh != nil && fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and
 		// grow the file again, so turn them into chunks first. Runs before
 		// the entry locks below: the flush takes its own.
-		ctx, cancelFunc := context.WithTimeout(context.Background(), metadataFlushTimeout)
-		flushStatus := wfs.doFlush(ctx, fh, input.Uid, input.Gid, false)
-		cancelFunc()
-		if flushStatus != fuse.OK {
+		if flushStatus := wfs.doFlush(context.Background(), fh, input.Uid, input.Gid, false, metadataFlushTimeout); flushStatus != fuse.OK {
 			return flushStatus
 		}
 	}
 	if fh != nil {
+		if _, ok := input.GetSize(); ok && path != "" && (!wfs.option.WritebackCache || wfs.option.NfsExport) {
+			// A size change is stored before the reply, as it is without an
+			// open handle. Deferred ahead of the unlocks below so it runs
+			// after them: the flush takes these locks itself.
+			defer func() {
+				if code == fuse.OK {
+					code = wfs.doFlush(context.Background(), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+				}
+			}()
+		}
+		active := wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
+		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
+		if wfs.shuttingDown.Load() {
+			return fuse.EIO
+		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
 		// entry is the handle's shared LockedEntry.Entry. Async upload workers
@@ -93,22 +137,54 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		entry = fh.entry.Entry
 	}
 
-	wormEnforced, wormEnabled := wfs.wormEnforcedForEntry(path, entry)
+	wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry)
 	if wormEnforced {
 		return fuse.EPERM
 	}
 
 	if size, ok := input.GetSize(); ok {
 		glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
+		// Refused before anything changes: the flush would refuse it after.
+		if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(size-current) {
+			return fuse.Status(syscall.ENOSPC)
+		}
 		// Invalidate the open-mtime cache so the next Open does not set
 		// FOPEN_KEEP_CACHE with stale kernel page cache data.
 		wfs.invalidateOpenMtimeCache(input.NodeId)
+		// Content inside the entry is cut to the new size, or stored as a
+		// chunk when the file grows past it.
+		if chunked, err := resizeInlineContent(entry, size, time.Now().UnixNano(), wfs.option.ChunkSizeLimit, wfs.saveDataAsChunk(path)); err != nil {
+			glog.Errorf("setattr %v size=%v: %v", path, size, err)
+			return writeErrorToFuseStatus(err)
+		} else if chunked && fh != nil {
+			fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
+			fh.entryChunkGroup.SetChunks(entry.Chunks)
+		}
 		oldFileSize := filer.FileSize(entry)
 		if size < oldFileSize {
+			// A manifest the cut goes through is cut as the chunks it holds.
+			cut, expanded, err := wfs.cutThroughManifests(ctx, path, entry.GetChunks(), int64(size))
+			if err != nil {
+				if ctx.Err() != nil {
+					return fuse.EINTR
+				}
+				glog.Warningf("%v truncate to %d: %v", path, size, err)
+				return fuse.EIO
+			}
+			if fh != nil {
+				fh.noteTruncate(size)
+				if expanded {
+					// Its chunks are not in the handle's base: a merge would take
+					// them for writes of this handle and put back the ones a
+					// peer's truncate dropped. Like a rewrite, they cannot go over
+					// a peer's chunk change.
+					fh.noteRewrite()
+				}
+			}
 			// fmt.Printf("truncate %v \n", fullPath)
 			var chunks []*filer_pb.FileChunk
 			var truncatedChunks []*filer_pb.FileChunk
-			for _, chunk := range entry.GetChunks() {
+			for _, chunk := range cut {
 				int64Size := int64(chunk.Size)
 				if chunk.Offset+int64Size > int64(size) {
 					// this chunk is truncated
@@ -128,13 +204,23 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			// set the new chunks and reset entry cache
 			entry.Chunks = chunks
 			if fh != nil {
+				fh.wfs.readAuth.Track(fh.FullPath(), chunks)
 				fh.entryChunkGroup.SetChunks(chunks)
 			}
 		}
 		truncNow := time.Now()
 		entry.Attributes.Mtime = truncNow.Unix()
 		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
+		if size != oldFileSize {
+			entry.Attributes.Md5 = nil
+		}
 		entry.Attributes.FileSize = size
+		if size == 0 {
+			clearS3Encryption(entry)
+			if fh != nil {
+				fh.entry.sseCheck = sync.Once{}
+			}
+		}
 		if size > oldFileSize {
 			// The writes that fill the range will not grow the file, so they
 			// charge nothing; the growth is counted here or the quota never
@@ -144,6 +230,75 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	}
 
+	if code := wfs.applySetAttr(path, input, entry); code != fuse.OK {
+		return code
+	}
+	if atime, ok := input.GetATime(); ok {
+		wfs.setAtime(input.NodeId, atime)
+	}
+
+	out.AttrValid = wfs.attrValidSec
+	size, includeSize := input.GetSize()
+	if includeSize {
+		out.Attr.Size = size
+	}
+	wfs.setAttrByPbEntry(&out.Attr, input.NodeId, entry, !includeSize)
+	wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
+	applyUnlinkedNlink(&out.Attr, path)
+
+	if fh != nil {
+		fh.dirtyMetadata = true
+		if includeSize {
+			fh.dirtyContent = true
+		}
+		return fuse.OK
+	}
+	if path == "" {
+		// removed while open: the remembered entry is all there is to update
+		wfs.rememberRemovedDir(input.NodeId, entry)
+		return fuse.OK
+	}
+
+	return wfs.saveEntry(path, entry)
+
+}
+
+func retainSetAttr(input *fuse.SetAttrIn, live, acked *filer_pb.Entry) {
+	if _, ok := input.GetMode(); ok {
+		live.Attributes.FileMode = chmod(live.Attributes.FileMode, acked.Attributes.FileMode)
+		live.WormEnforcedAtTsNs = acked.WormEnforcedAtTsNs
+	}
+	_, uidSet := input.GetUID()
+	_, gidSet := input.GetGID()
+	if uidSet {
+		live.Attributes.Uid = acked.Attributes.Uid
+	}
+	if gidSet {
+		live.Attributes.Gid = acked.Attributes.Gid
+	}
+	if (uidSet || gidSet) && chownKillsSetId(runtime.GOOS, input.Caller.Uid, live.IsDirectory) {
+		live.Attributes.FileMode &^= 0o6000
+	}
+	if _, ok := input.GetMTime(); ok {
+		live.Attributes.Mtime, live.Attributes.MtimeNs = acked.Attributes.Mtime, acked.Attributes.MtimeNs
+	}
+	live.Attributes.Ctime, live.Attributes.CtimeNs = acked.Attributes.Ctime, acked.Attributes.CtimeNs
+}
+
+// chownKillsSetId reports whether the mount clears the SUID and SGID bits on a
+// chown. Linux sends the cleared mode with the chown itself, since the mount
+// does not handle killpriv. Elsewhere a caller other than root clears them,
+// except on a directory. input.Uid is the new owner; the caller is
+// input.Caller.Uid.
+func chownKillsSetId(goos string, callerUid uint32, isDirectory bool) bool {
+	return goos != "linux" && callerUid != 0 && !isDirectory
+}
+
+func (wfs *WFS) applySetAttr(path util.FullPath, input *fuse.SetAttrIn, entry *filer_pb.Entry) fuse.Status {
+	wormEnforced, wormEnabled := wfs.wormEnforcedForEntry(path, entry)
+	if wormEnforced {
+		return fuse.EPERM
+	}
 	if mode, ok := input.GetMode(); ok {
 		// commit the file to worm when it is set to readonly at the first time
 		if entry.WormEnforcedAtTsNs == 0 && wormEnabled && !hasWritePermission(mode) {
@@ -174,13 +329,8 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}
 
-	// POSIX: clear SUID/SGID bits when ownership changes (unless caller is root).
-	if ownerChanged && input.Uid != 0 {
+	if ownerChanged && chownKillsSetId(runtime.GOOS, input.Caller.Uid, entry.IsDirectory) {
 		entry.Attributes.FileMode &^= 0o6000
-	}
-
-	if atime, ok := input.GetATime(); ok {
-		wfs.setAtime(input.NodeId, atime)
 	}
 
 	if mtime, ok := input.GetMTime(); ok {
@@ -193,22 +343,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	entry.Attributes.Ctime = now.Unix()
 	entry.Attributes.CtimeNs = int32(now.Nanosecond())
 
-	out.AttrValid = wfs.attrValidSec
-	size, includeSize := input.GetSize()
-	if includeSize {
-		out.Attr.Size = size
-	}
-	wfs.setAttrByPbEntry(&out.Attr, input.NodeId, entry, !includeSize)
-	wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
-	applyUnlinkedNlink(&out.Attr, path)
-
-	if fh != nil {
-		fh.dirtyMetadata = true
-		return fuse.OK
-	}
-
-	return wfs.saveEntry(path, entry)
-
+	return fuse.OK
 }
 
 func (wfs *WFS) setRootAttr(out *fuse.AttrOut) {
@@ -329,7 +464,15 @@ func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
 // touchDirMtimeCtime updates a directory's mtime and ctime on the filer.
 // POSIX requires this when entries are created or removed in the directory.
 func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
-	dirEntry, _, code := wfs.maybeLoadEntry(dirPath)
+	// The mount root reports its own times (setRootAttr), and maybeLoadEntry
+	// synthesizes its entry from the mount options instead of reading the
+	// filer. Saving that entry would replace the real directory on the filer,
+	// dropping what only the filer holds: its extended attributes and, when the
+	// root is a bucket, the bucket's quota and the settings S3 keeps on it.
+	if string(dirPath) == wfs.option.FilerMountRootPath {
+		return
+	}
+	dirEntry, _, code := wfs.maybeLoadEntry(context.Background(), dirPath)
 	if code != fuse.OK || dirEntry == nil || dirEntry.Attributes == nil {
 		return
 	}
@@ -399,10 +542,10 @@ func (wfs *WFS) setAtime(inode uint64, t time.Time) {
 }
 
 // applyInMemoryAtime overlays the in-memory atime onto a fuse.Attr if present.
-// forgetInMemoryTimes drops the overlays for an inode. Both maps are keyed by
-// inode and inodes are derived from the path, so a delete and recreate can
+// forgetInMemoryTimes drops the overlays for an inode. All these maps are keyed
+// by inode and inodes are derived from the path, so a delete and recreate can
 // hand the same number to a different file — which would then inherit the
-// previous one's access or modification time.
+// previous one's access or modification time, or a removed directory's entry.
 func (wfs *WFS) forgetInMemoryTimes(inode uint64) {
 	wfs.atimeMu.Lock()
 	delete(wfs.atimeMap, inode)
@@ -411,6 +554,41 @@ func (wfs *WFS) forgetInMemoryTimes(inode uint64) {
 	wfs.dirMtimeMu.Lock()
 	delete(wfs.dirMtimeMap, inode)
 	wfs.dirMtimeMu.Unlock()
+
+	wfs.removedDirMu.Lock()
+	delete(wfs.removedDirs, inode)
+	wfs.removedDirMu.Unlock()
+}
+
+// rememberRemovedDir keeps the last-known entry of a directory removed while
+// the kernel still references its inode. A directory has no file handle to
+// live on through, so this is what serves fstat/fchmod/f*xattr on a still-open
+// descriptor until the final forget. Mutations publish through here as well,
+// replacing the stored entry wholesale.
+//
+// The final forget's cleanup cannot miss an insert: Rmdir inserts inside
+// RemovePath's callback, under the same inode table lock the forget releases
+// under, and a publish runs inside a request whose open descriptor keeps the
+// kernel from issuing that forget at all.
+func (wfs *WFS) rememberRemovedDir(inode uint64, entry *filer_pb.Entry) {
+	wfs.removedDirMu.Lock()
+	if wfs.removedDirs == nil {
+		wfs.removedDirs = make(map[uint64]*filer_pb.Entry)
+	}
+	wfs.removedDirs[inode] = entry
+	wfs.removedDirMu.Unlock()
+}
+
+// removedDirEntry hands out a private copy: stored entries are never mutated
+// in place, so concurrent readers cannot see a half-applied change.
+func (wfs *WFS) removedDirEntry(inode uint64) *filer_pb.Entry {
+	wfs.removedDirMu.Lock()
+	entry := wfs.removedDirs[inode]
+	wfs.removedDirMu.Unlock()
+	if entry == nil {
+		return nil
+	}
+	return proto.Clone(entry).(*filer_pb.Entry)
 }
 
 func (wfs *WFS) applyInMemoryAtime(out *fuse.Attr, inode uint64) {

@@ -16,7 +16,7 @@ import (
 // TestPromoteToPrefixObject covers a key written before the keys nested under it:
 // the file becomes the directory they live in, and has to stay an object of its own.
 func TestPromoteToPrefixObject(t *testing.T) {
-	f, store := newTestFilerWithStubStore()
+	f, store := newTestFilerWithStubStore(t)
 	ctx := context.Background()
 
 	object := &Entry{
@@ -46,10 +46,54 @@ func TestPromoteToPrefixObject(t *testing.T) {
 	assert.Zero(t, promoted.Attr.TtlSec)
 }
 
+// TestPrefixObjectKeepsDirectoryAttributes covers an object landing on a
+// directory that other keys nest under: the object's data replaces the object
+// slot while the directory keeps its own mode and owner — but not fields a
+// marker left behind, which belong to the object the marker held.
+func TestPrefixObjectKeepsDirectoryAttributes(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	ctx := context.Background()
+
+	dirPath := util.FullPath("/buckets/bkt/a/foo")
+	require.NoError(t, store.InsertEntry(ctx, &Entry{
+		FullPath: dirPath,
+		Attr: Attr{
+			Mode:     os.ModeDir | 0o700,
+			Uid:      1000,
+			Gid:      1001,
+			UserName: "dirowner",
+		},
+		Extended: map[string][]byte{s3_constants.SeaweedFSSSES3Key: []byte("stale")},
+	}))
+
+	marked := &Entry{
+		FullPath: dirPath,
+		Attr: Attr{
+			Mode: os.ModeDir | 0o771,
+			Uid:  filer_pb.OS_UID,
+			Gid:  filer_pb.OS_GID,
+		},
+		Chunks:   []*filer_pb.FileChunk{{FileId: "1,02", Size: 3}},
+		Extended: map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")},
+	}
+	require.NoError(t, f.CreateEntry(ctx, marked, nil, false, false, nil, false, f.MaxFilenameLength))
+
+	found, err := store.FindEntry(ctx, dirPath)
+	require.NoError(t, err)
+	require.NotNil(t, found)
+	assert.Equal(t, os.ModeDir|0o700, found.Attr.Mode, "the directory keeps its own mode")
+	assert.Equal(t, uint32(1000), found.Attr.Uid)
+	assert.Equal(t, uint32(1001), found.Attr.Gid)
+	assert.Equal(t, "dirowner", found.Attr.UserName)
+	assert.NotContains(t, found.Extended, s3_constants.SeaweedFSSSES3Key,
+		"the marker's encryption fields must not leak onto the plaintext object")
+	assert.Equal(t, marked.Chunks, found.Chunks, "the object's data still lands")
+}
+
 // TestExpiredDirectoryIsNotDeletedOnRead pins the other half: a TTL an older build
 // left on a promoted directory must not take the keys under it with it.
 func TestExpiredDirectoryIsNotDeletedOnRead(t *testing.T) {
-	f, store := newTestFilerWithStubStore()
+	f, store := newTestFilerWithStubStore(t)
 	ctx := context.Background()
 
 	dirPath := util.FullPath("/buckets/bkt/a/foo")
@@ -74,4 +118,52 @@ func TestExpiredDirectoryIsNotDeletedOnRead(t *testing.T) {
 	stillThere, err := store.FindEntry(ctx, nested.FullPath)
 	require.NoError(t, err)
 	require.NotNil(t, stillThere)
+}
+
+// TestExpiredFileIsDeletedOnRead pins the native cache-TTL path: regular
+// entries become invisible and their metadata row is removed without a
+// cache-specific transaction or reverse Volume index.
+func TestExpiredFileIsDeletedOnRead(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	ctx := context.Background()
+
+	filePath := util.FullPath("/buckets/lmcache/expired")
+	expired := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, store.InsertEntry(ctx, &Entry{
+		FullPath: filePath,
+		Attr: Attr{
+			Mode:   0o644,
+			Crtime: expired,
+			Mtime:  expired,
+			TtlSec: 60,
+		},
+		Chunks: []*filer_pb.FileChunk{{FileId: "7,01", Size: 4}},
+	}))
+
+	found, err := f.FindEntry(ctx, filePath)
+	require.ErrorIs(t, err, filer_pb.ErrNotFound)
+	require.Nil(t, found)
+
+	_, err = store.FindEntry(ctx, filePath)
+	require.ErrorIs(t, err, filer_pb.ErrNotFound,
+		"native TTL lookup should remove the expired metadata row")
+}
+
+func TestListDirectoryEntriesContextCanceled(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, store.InsertEntry(ctx, &Entry{
+		FullPath: util.FullPath("/dir/file1.txt"),
+		Attr:     Attr{Mode: 0o644},
+	}))
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, _, err := f.doListDirectoryEntries(canceledCtx, util.FullPath("/dir"), "", false, 10, "", func(entry *Entry) (bool, error) {
+		return true, nil
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "context canceled")
 }

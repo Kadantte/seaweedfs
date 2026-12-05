@@ -3,30 +3,31 @@
 //! Implements the bidirectional streaming `SendHeartbeat` RPC to the master,
 //! matching Go's `server/volume_grpc_client_to_master.go`.
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
-use super::grpc_client::{build_grpc_endpoint, GRPC_MAX_MESSAGE_SIZE};
-use super::volume_server::VolumeServerState;
+use super::grpc_client::{GrpcDialOptions, connect_channel, master_client};
+use super::volume_server::{VolumeServerState, to_http_address};
 use crate::pb::master_pb;
-use crate::pb::master_pb::seaweed_client::SeaweedClient;
 use crate::pb::volume_server_pb;
 use crate::remote_storage::s3_tier::{S3TierBackend, S3TierConfig};
+use crate::storage::erasure_coding::ec_shard::EcShardDiskCheck;
 use crate::storage::store::Store;
+use crate::storage::types::{NeedleId, VolumeId};
 use crate::storage::volume_report::VolumeReportKey;
 use crate::storage::volume_report_hash::report_hash;
-use crate::storage::types::NeedleId;
 
 const DUPLICATE_UUID_RETRY_MESSAGE: &str = "duplicate UUIDs detected, retrying connection";
 const MAX_DUPLICATE_UUID_RETRIES: u32 = 3;
+const MAX_TTL_VOLUME_REMOVAL_DELAY: u32 = 10;
 
 /// Configuration for the heartbeat client.
+#[derive(Clone)]
 pub struct HeartbeatConfig {
     pub ip: String,
     pub port: u16,
@@ -54,11 +55,23 @@ pub async fn run_heartbeat_with_state(
         config.master_addresses
     );
 
+    if config.master_addresses.is_empty() {
+        warn!("Volume server has no master addresses to heartbeat to; heartbeats disabled");
+        state.is_heartbeating.store(false, Ordering::Relaxed);
+        return;
+    }
+
     let pulse = Duration::from_secs(config.pulse_seconds.max(1));
     let mut new_leader: Option<String> = None;
     let mut duplicate_retry_count: u32 = 0;
+    // When a stream a leader had answered last ended, `None` before first
+    // registration. Until then, and for a pulse after each loss, the retry
+    // loop reconnects promptly instead of pacing a full pulse. Mirrors Go's
+    // `confirmedLeaderOnce` and `leaderLostAt`.
+    let mut leader_lost_at: Option<tokio::time::Instant> = None;
 
     loop {
+        let mut tried_hints: HashSet<String> = HashSet::new();
         for master_addr in &config.master_addresses {
             if is_stopping(&state) {
                 state.is_heartbeating.store(false, Ordering::Relaxed);
@@ -71,105 +84,187 @@ pub async fn run_heartbeat_with_state(
                 return;
             }
 
-            // If we have a leader redirect, sleep 3s then connect to the leader
-            // instead of iterating through the seed list
-            let target_addr = if let Some(ref leader) = new_leader {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                leader.clone()
-            } else {
-                master_addr.clone()
-            };
-
-            let grpc_addr = to_grpc_address(&target_addr);
-            info!("Connecting heartbeat to master {}", grpc_addr);
-
-            // Determine what action to take after the heartbeat attempt.
-            // We convert the error to a string immediately so the non-Send
-            // Box<dyn Error> is dropped before any .await point.
-            enum PostAction {
-                LeaderRedirect(String),
-                Done,
-                SleepDuplicate(Duration),
-                SleepPulse,
-            }
-            let action = match do_heartbeat(&config, &state, &grpc_addr, &target_addr, pulse, &mut shutdown_rx)
-                .await
-            {
-                Ok(Some(leader)) => {
-                    info!("Master leader changed to {}", leader);
-                    PostAction::LeaderRedirect(leader)
-                }
-                Ok(None) => {
-                    duplicate_retry_count = 0;
-                    PostAction::Done
-                }
-                Err(e) => {
-                    let err_msg = e.to_string();
-                    // Drop `e` (non-Send) before any .await
-                    drop(e);
-                    warn!("Heartbeat to {} error: {}", grpc_addr, err_msg);
-
-                    if err_msg.contains(DUPLICATE_UUID_RETRY_MESSAGE) {
-                        if duplicate_retry_count >= MAX_DUPLICATE_UUID_RETRIES {
-                            error!("Shut down Volume Server due to persistent duplicate volume directories after 3 retries");
-                            error!(
-                                "Please check if another volume server is using the same directory"
-                            );
-                            std::process::exit(1);
-                        }
-                        let retry_delay = duplicate_uuid_retry_delay(duplicate_retry_count);
-                        duplicate_retry_count += 1;
-                        warn!(
-                            "Waiting {:?} before retrying due to duplicate UUID detection (attempt {}/3)...",
-                            retry_delay, duplicate_retry_count
-                        );
-                        PostAction::SleepDuplicate(retry_delay)
-                    } else {
-                        duplicate_retry_count = 0;
-                        PostAction::SleepPulse
-                    }
-                }
-            };
-
-            match action {
-                PostAction::LeaderRedirect(leader) => {
-                    new_leader = Some(leader);
+            // Named leaders are tried on top of the seed scan rather than in
+            // the next seed's place: a peer that keeps naming a dead leader
+            // would otherwise eat that seed's slot on every pass and starve
+            // it. A fresh name is followed right away — the pending seed may
+            // be the master the stream just lost — and a name already dialed
+            // this pass is not dialed again. A hint naming the upcoming seed
+            // is covered by the seed dial itself. Mirrors Go's heartbeat loop.
+            let mut hints = 0;
+            while let Some(leader) = new_leader.clone() {
+                let leader_http = to_http_address(&leader).into_owned();
+                if leader_http == to_http_address(master_addr).as_ref()
+                    || tried_hints.contains(&leader_http)
+                    || hints >= config.master_addresses.len()
+                {
                     break;
                 }
-                PostAction::Done => {
-                    new_leader = None;
-                }
-                PostAction::SleepDuplicate(delay) => {
-                    new_leader = None;
-                    tokio::time::sleep(delay).await;
-                }
-                PostAction::SleepPulse => {
-                    new_leader = None;
-                    tokio::time::sleep(pulse).await;
+                tried_hints.insert(leader_http);
+                hints += 1;
+                // the new leader may actually is the same master
+                // need to wait a bit before adding itself
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                new_leader = heartbeat_once(
+                    &config,
+                    &state,
+                    &leader,
+                    pulse,
+                    &mut shutdown_rx,
+                    &mut leader_lost_at,
+                    &mut duplicate_retry_count,
+                )
+                .await;
+                if is_stopping(&state) {
+                    break;
                 }
             }
-
-            // If we connected to a leader (not seed list), break out after one attempt
-            // so we either reconnect to the new leader or fall back to seed list
-            if new_leader.is_some() {
+            if is_stopping(&state) {
+                break;
+            }
+            if let Some(ref leader) = new_leader
+                && to_http_address(leader) == to_http_address(master_addr)
+            {
+                // the seed dial covers a hint that names the seed itself
+                new_leader = None;
+            }
+            tried_hints.insert(to_http_address(master_addr).into_owned());
+            if let Some(named) = heartbeat_once(
+                &config,
+                &state,
+                master_addr,
+                pulse,
+                &mut shutdown_rx,
+                &mut leader_lost_at,
+                &mut duplicate_retry_count,
+            )
+            .await
+            {
+                // A hint the cap left untried stays pending: the seed's
+                // answer replaces it only once it was dialed.
+                let tried = new_leader
+                    .as_ref()
+                    .is_none_or(|p| tried_hints.contains(to_http_address(p).as_ref()));
+                if tried {
+                    new_leader = Some(named);
+                }
+            }
+            if is_stopping(&state) {
                 break;
             }
         }
 
-        // If we have a leader redirect, skip the sleep and reconnect immediately
-        if new_leader.is_some() {
-            continue;
-        }
+        // Pacing lives in the per-attempt error path, as in Go: a failed try
+        // already slept its retry delay, so a round-losing pass over the seed
+        // list restarts right away.
+    }
+}
 
-        tokio::select! {
-            _ = tokio::time::sleep(pulse) => {}
-            _ = shutdown_rx.recv() => {
-                state.is_heartbeating.store(false, Ordering::Relaxed);
-                info!("Heartbeat shutting down");
-                return;
+/// One heartbeat attempt on `target_addr`; returns the leader the stream or
+/// the peer refresh named — `None` when neither did. Mirrors Go's
+/// `heartbeatOnce`.
+async fn heartbeat_once(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+    target_addr: &str,
+    pulse: Duration,
+    shutdown_rx: &mut broadcast::Receiver<()>,
+    leader_lost_at: &mut Option<tokio::time::Instant>,
+    duplicate_retry_count: &mut u32,
+) -> Option<String> {
+    let grpc_addr = to_grpc_address(target_addr);
+    info!("Connecting heartbeat to master {}", grpc_addr);
+
+    // Determine what action to take after the heartbeat attempt.
+    // We convert the error to a string immediately so the non-Send
+    // Box<dyn Error> is dropped before any .await point.
+    enum PostAction {
+        SleepDuplicate(Duration),
+        SleepPulse,
+    }
+    let mut confirmed_leader = false;
+    let result = do_heartbeat(
+        config,
+        state,
+        &grpc_addr,
+        target_addr,
+        pulse,
+        shutdown_rx,
+        &mut confirmed_leader,
+    )
+    .await
+    .map_err(|e| e.to_string());
+    if confirmed_leader {
+        *leader_lost_at = Some(tokio::time::Instant::now());
+    }
+    let action = match result {
+        Ok(Some(leader)) => {
+            info!("Master leader changed to {}", leader);
+            return Some(leader);
+        }
+        Ok(None) => {
+            *duplicate_retry_count = 0;
+            return None;
+        }
+        Err(err_msg) => {
+            warn!("Heartbeat to {} error: {}", grpc_addr, err_msg);
+
+            if err_msg.contains(DUPLICATE_UUID_RETRY_MESSAGE) {
+                if *duplicate_retry_count >= MAX_DUPLICATE_UUID_RETRIES {
+                    error!(
+                        "Shut down Volume Server due to persistent duplicate volume directories after 3 retries"
+                    );
+                    error!("Please check if another volume server is using the same directory");
+                    std::process::exit(1);
+                }
+                let retry_delay = duplicate_uuid_retry_delay(*duplicate_retry_count);
+                *duplicate_retry_count += 1;
+                warn!(
+                    "Waiting {:?} before retrying due to duplicate UUID detection (attempt {}/3)...",
+                    retry_delay, duplicate_retry_count
+                );
+                PostAction::SleepDuplicate(retry_delay)
+            } else {
+                *duplicate_retry_count = 0;
+                PostAction::SleepPulse
+            }
+        }
+    };
+
+    match action {
+        PostAction::SleepDuplicate(delay) => {
+            tokio::time::sleep(delay).await;
+        }
+        PostAction::SleepPulse => {
+            // The lookup spends part of the retry delay rather than adding
+            // to it.
+            let retry_at = tokio::time::Instant::now() + pulse;
+            let unregistered_or_just_lost = leader_lost_at.is_none_or(|at| at.elapsed() < pulse);
+            let leader = refresh_leader_from_peers(config, state, target_addr, pulse).await;
+            let mut wait = retry_at.saturating_duration_since(tokio::time::Instant::now());
+            if wait > Duration::from_secs(1)
+                && (!state.current_master().await.is_empty() || unregistered_or_just_lost)
+            {
+                // A leader just named by the refresh usually accepts the
+                // next stream right away, an unregistered server has
+                // nothing else to do, and a master that just dropped the
+                // stream is usually back within a second, so reconnect
+                // promptly. Otherwise keep the pulse backoff.
+                wait = Duration::from_secs(1);
+            }
+            tokio::time::sleep(wait).await;
+            if let Some(leader) = leader
+                && to_http_address(&leader) != to_http_address(target_addr)
+            {
+                // Dial the leader the other masters just named rather than
+                // the next seed, which can be the master this stream just
+                // lost: an unreachable master holds each dial for the
+                // connect timeout before the loop moves on.
+                return Some(leader);
             }
         }
     }
+    None
 }
 
 /// Convert a master address to a gRPC `host:port` target.
@@ -181,10 +276,10 @@ pub async fn run_heartbeat_with_state(
 pub fn to_grpc_address(master_addr: &str) -> String {
     if let Some((host, port_str)) = master_addr.rsplit_once(':') {
         // "host:port.grpcPort" — the part after the last '.' is the gRPC port.
-        if let Some((_, grpc_port)) = port_str.rsplit_once('.') {
-            if grpc_port.parse::<u16>().is_ok() {
-                return format!("{}:{}", host, grpc_port);
-            }
+        if let Some((_, grpc_port)) = port_str.rsplit_once('.')
+            && grpc_port.parse::<u16>().is_ok()
+        {
+            return format!("{}:{}", host, grpc_port);
         }
         if let Ok(port) = port_str.parse::<u16>() {
             let grpc_port = port + 10000;
@@ -212,7 +307,7 @@ async fn check_with_master(config: &HeartbeatConfig, state: &Arc<VolumeServerSta
                     if changed {
                         state.metrics_notify.notify_waiters();
                     }
-                    apply_storage_backends(state, &resp.storage_backends);
+                    apply_storage_backends(&resp.storage_backends);
                     info!(
                         "Got master configuration from {}: metrics_address={}, metrics_interval={}s",
                         master_addr, resp.metrics_address, resp.metrics_interval_seconds
@@ -236,25 +331,87 @@ pub async fn try_get_master_configuration(
     grpc_addr: &str,
     tls: Option<&super::grpc_client::OutgoingGrpcTlsConfig>,
 ) -> Result<master_pb::GetMasterConfigurationResponse, Box<dyn std::error::Error>> {
-    let channel = build_grpc_endpoint(grpc_addr, tls)?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .connect()
-        .await?;
-    let mut client = SeaweedClient::with_interceptor(
-        channel,
-        super::request_id::outgoing_request_id_interceptor,
-    )
-    .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
-    .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE);
+    let channel = connect_channel(grpc_addr, tls, GrpcDialOptions::unary()).await?;
+    let mut client = master_client(channel);
     let resp = client
         .get_master_configuration(master_pb::GetMasterConfigurationRequest {})
         .await?;
     Ok(resp.into_inner())
 }
 
+/// Publish the leader the configured masters report, so lookups stop going
+/// to the master the heartbeat just lost while the loop retries. Without an
+/// answer inside `timeout` the published master is cleared: the lost master
+/// is dead or no longer leader, and a follower answers lookups from its own
+/// cache rather than refusing them, and returns it so the loop can dial it
+/// next. The lost master is asked last: an unreachable one holds its lookup
+/// open long enough to starve the peers that know the new leader. Mirrors
+/// Go's refreshLeaderFromPeers.
+async fn refresh_leader_from_peers(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+    lost: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let ordered = masters_asking_last(&config.master_addresses, lost);
+    let lookup = lookup_leader_from_peers(&ordered, state.outgoing_grpc_tls.as_ref());
+    match tokio::time::timeout(timeout, lookup).await {
+        Ok(Some(leader)) => {
+            publish_current_master(state, &leader).await;
+            Some(leader)
+        }
+        _ => {
+            state.current_master_url.write().await.clear();
+            None
+        }
+    }
+}
+
+/// Return masters with every entry equal to `lost` (same HTTP address) moved
+/// to the end, keeping the order of the rest. Mirrors Go's mastersAskingLast.
+fn masters_asking_last(masters: &[String], lost: &str) -> Vec<String> {
+    let lost_http = to_http_address(lost);
+    let mut ordered = Vec::with_capacity(masters.len());
+    let mut tail = Vec::new();
+    for m in masters {
+        if !lost.is_empty() && to_http_address(m) == lost_http {
+            tail.push(m.clone());
+        } else {
+            ordered.push(m.clone());
+        }
+    }
+    ordered.extend(tail);
+    ordered
+}
+
+/// Ask each seed master for the raft leader and return the first answer, or
+/// None when none replies with one. Mirrors Go's
+/// `operation.LookupRaftLeaderMaster`.
+pub async fn lookup_leader_from_peers(
+    master_addrs: &[String],
+    tls: Option<&super::grpc_client::OutgoingGrpcTlsConfig>,
+) -> Option<String> {
+    for master_addr in master_addrs {
+        let grpc_addr = to_grpc_address(master_addr);
+        if let Ok(resp) = try_get_master_configuration(&grpc_addr, tls).await
+            && !resp.leader.is_empty()
+        {
+            return Some(resp.leader);
+        }
+    }
+    None
+}
+
 fn is_stopping(state: &VolumeServerState) -> bool {
     *state.is_stopping.read().unwrap()
+}
+
+/// Store the master lookups should go to, in the address form it was
+/// announced in — `host:port` or `host:port.grpcPort` — so an explicit gRPC
+/// port survives to the gRPC callers, mirroring Go's setCurrentMaster.
+/// The heartbeat calls this only for a master known to lead.
+async fn publish_current_master(state: &Arc<VolumeServerState>, master: &str) {
+    *state.current_master_url.write().await = master.to_string();
 }
 
 fn duplicate_uuid_retry_delay(retry_count: u32) -> Duration {
@@ -296,7 +453,7 @@ fn apply_master_volume_options(store: &Store, hb_resp: &master_pb::HeartbeatResp
         volume_opts_changed = true;
     }
 
-    volume_opts_changed && store.maybe_adjust_volume_max()
+    volume_opts_changed
 }
 
 type EcShardDeltaKey = (u32, String, u32, u32);
@@ -308,6 +465,13 @@ fn collect_ec_shard_delta_messages(
 
     for (disk_id, loc) in store.locations.iter().enumerate() {
         for (_, ec_vol) in loc.ec_volumes() {
+            let (_, _, quarantined) = ec_vol.get_io_error_state();
+            if quarantined {
+                continue;
+            }
+            // Same numbers the full EC heartbeat carries, read off the active
+            // generation's index and journal; one call covers every shard.
+            let (file_count, delete_count) = ec_vol.file_and_delete_count();
             for shard in ec_vol.shards.iter().flatten() {
                 messages.insert(
                     (
@@ -324,6 +488,8 @@ fn collect_ec_shard_delta_messages(
                         disk_type: ec_vol.disk_type.to_string(),
                         expire_at_sec: ec_vol.expire_at_sec,
                         disk_id: disk_id as u32,
+                        file_count,
+                        delete_count,
                         encode_ts_ns: ec_vol.encode_ts_ns,
                         ..Default::default()
                     },
@@ -346,7 +512,17 @@ fn diff_ec_shard_delta_messages(
     let mut deleted_ec_shards = Vec::new();
 
     for (key, message) in current {
-        if previous.get(key) != Some(message) {
+        // Counts move with every delete; the full EC heartbeat carries those,
+        // so only a change to the shard itself is news here.
+        let unchanged = previous.get(key).is_some_and(|prev| {
+            *message
+                == master_pb::VolumeEcShardInformationMessage {
+                    file_count: message.file_count,
+                    delete_count: message.delete_count,
+                    ..prev.clone()
+                }
+        });
+        if !unchanged {
             new_ec_shards.push(message.clone());
         }
     }
@@ -368,6 +544,22 @@ fn diff_ec_shard_delta_messages(
     (new_ec_shards, deleted_ec_shards)
 }
 
+/// A volume heartbeat carries no shard list, only the expired shards it
+/// deleted, so that is all it may take out of the delta baseline.
+fn forget_reported_ec_deletions(
+    last_ec_shards: &mut HashMap<EcShardDeltaKey, master_pb::VolumeEcShardInformationMessage>,
+    heartbeat: &master_pb::Heartbeat,
+) {
+    last_ec_shards.retain(|(id, collection, disk_id, shard_id), _| {
+        !heartbeat.deleted_ec_shards.iter().any(|deleted| {
+            deleted.id == *id
+                && deleted.collection == *collection
+                && deleted.disk_id == *disk_id
+                && deleted.ec_index_bits & (1u32 << shard_id) != 0
+        })
+    });
+}
+
 /// Perform one heartbeat session with a master server.
 async fn do_heartbeat(
     config: &HeartbeatConfig,
@@ -376,53 +568,40 @@ async fn do_heartbeat(
     current_master: &str,
     pulse: Duration,
     shutdown_rx: &mut broadcast::Receiver<()>,
+    confirmed_leader: &mut bool,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let channel = build_grpc_endpoint(grpc_addr, state.outgoing_grpc_tls.as_ref())?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .connect()
-        .await?;
-
-    let mut client = SeaweedClient::with_interceptor(
-        channel,
-        super::request_id::outgoing_request_id_interceptor,
+    let channel = connect_channel(
+        grpc_addr,
+        state.outgoing_grpc_tls.as_ref(),
+        GrpcDialOptions::long(),
     )
-    .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
-    .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE);
+    .await?;
+
+    let mut client = master_client(channel);
 
     let (tx, rx) = tokio::sync::mpsc::channel::<master_pb::Heartbeat>(32);
 
-    // This master may know nothing about this server, and has not yet said
-    // whether it understands digests, so start from the whole list.
-    state.store.read().unwrap().volume_report.reset();
-
     // Keep track of what we sent, to generate delta updates
-    let (initial_hb, initial_volumes) = collect_heartbeat_with_snapshot(config, state);
+    let (initial_hb, initial_volumes) = off_runtime(config, state, |config, state| {
+        // This master may know nothing about this server, and has not yet said
+        // whether it understands digests, so start from the whole list.
+        state.store.read().unwrap().volume_report.reset();
+        collect_heartbeat_with_snapshot(config, state)
+    })
+    .await?;
     let mut last_volumes: HashMap<u32, VolumeIdentity> = volume_identities(&initial_volumes);
-    let mut last_ec_shards = {
-        let store = state.store.read().unwrap();
-        collect_ec_shard_delta_messages(&store)
-    };
 
     // Send initial heartbeats BEFORE calling send_heartbeat to avoid deadlock:
     // the server won't send response headers until it receives the first message,
     // but send_heartbeat().await waits for response headers.
     tx.send(initial_hb).await?;
-    tx.send(collect_ec_heartbeat(config, state)).await?;
+    let (initial_ec_hb, mut last_ec_shards) = ec_tick_pass(config, state).await?;
+    tx.send(initial_ec_hb).await?;
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let mut response_stream = client.send_heartbeat(stream).await?.into_inner();
 
     info!("Heartbeat stream established with {}", grpc_addr);
-    // Publish the master we're now talking to in canonical http host:port
-    // form so Ping admission can recognise it once a leader change moves us
-    // off the seed list. Mirrors Go's vs.setCurrentMaster(masterAddress).
-    {
-        let normalised =
-            super::volume_server::to_http_address(current_master).into_owned();
-        let mut guard = state.current_master_url.write().await;
-        *guard = normalised;
-    }
     if is_stopping(state) {
         state.is_heartbeating.store(false, Ordering::Relaxed);
         send_deregister_heartbeat(config, state, &tx).await;
@@ -441,13 +620,31 @@ async fn do_heartbeat(
             resp = response_stream.message() => {
                 match resp {
                     Ok(Some(hb_resp)) => {
-                        // Match Go ordering: DuplicatedUuids first, then volume
-                        // options, then leader redirect.
+                        // A reply names the leader or comes from it, so it
+                        // settles where lookups go before anything else on the
+                        // reply is handled: a follower reply carries no other
+                        // fields, and a leader stays the lookup target even
+                        // when it rejects this registration. Mirrors Go.
+                        if !hb_resp.leader.is_empty() {
+                            if super::volume_server::to_http_address(current_master)
+                                != super::volume_server::to_http_address(&hb_resp.leader)
+                            {
+                                publish_current_master(state, &hb_resp.leader).await;
+                                return Ok(Some(hb_resp.leader));
+                            }
+                        } else if !*confirmed_leader {
+                            // The leader answers every new stream without
+                            // naming a leader, so this peer is the one lookups
+                            // go to.
+                            *confirmed_leader = true;
+                            publish_current_master(state, current_master).await;
+                        }
                         if !hb_resp.duplicated_uuids.is_empty() {
-                            let duplicate_dirs = {
-                                let store = state.store.read().unwrap();
-                                duplicate_directories(&store, &hb_resp.duplicated_uuids)
-                            };
+                            let uuids = hb_resp.duplicated_uuids.clone();
+                            let duplicate_dirs = off_runtime(config, state, move |_, state| {
+                                duplicate_directories(&state.store.read().unwrap(), &uuids)
+                            })
+                            .await?;
                             error!(
                                 "Master reported duplicate volume directories: {:?}",
                                 duplicate_dirs
@@ -458,18 +655,22 @@ async fn do_heartbeat(
                             )
                             .into());
                         }
-                        let changed = {
-                            let s = state.store.read().unwrap();
-                            apply_master_volume_options(&s, &hb_resp)
-                        };
-                        if changed {
+                        let echo_max_volume_id = hb_resp.max_volume_id;
+                        let echo_topology_id = hb_resp.topology_id.clone();
+                        off_runtime(config, state, move |_, state| {
+                            let store = state.store.read().unwrap();
+                            store.update_max_volume_id_seen(echo_max_volume_id);
+                            store.update_last_seen_topology_id(&echo_topology_id);
+                        })
+                        .await?;
+                        let options_changed =
+                            volume_options_pass(config, state, &hb_resp).await?;
+                        if options_changed && maybe_adjust_volume_max(config, state).await? {
                             let (adjusted_hb, adjusted_volumes) =
-                                collect_heartbeat_with_snapshot(config, state);
+                                off_runtime(config, state, collect_heartbeat_with_snapshot)
+                                    .await?;
                             last_volumes = volume_identities(&adjusted_volumes);
-                            last_ec_shards = {
-                                let store = state.store.read().unwrap();
-                                collect_ec_shard_delta_messages(&store)
-                            };
+                            forget_reported_ec_deletions(&mut last_ec_shards, &adjusted_hb);
                             if tx.send(adjusted_hb).await.is_err() {
                                 return Ok(None);
                             }
@@ -482,11 +683,6 @@ async fn do_heartbeat(
                         if metrics_changed {
                             state.metrics_notify.notify_waiters();
                         }
-                        // Match Go: only redirect if leader is non-empty AND
-                        // different from the current master we're connected to.
-                        if !hb_resp.leader.is_empty() && current_master != hb_resp.leader {
-                            return Ok(Some(hb_resp.leader));
-                        }
                     }
                     Ok(None) => return Ok(None),
                     Err(e) => return Err(Box::new(e)),
@@ -494,27 +690,19 @@ async fn do_heartbeat(
             }
 
             _ = volume_tick.tick() => {
-                {
-                    let s = state.store.read().unwrap();
-                    s.maybe_adjust_volume_max();
-                }
-                let (current_hb, current_volumes) = collect_heartbeat_with_snapshot(config, state);
+                maybe_adjust_volume_max(config, state).await?;
+                let (current_hb, current_volumes) =
+                    off_runtime(config, state, collect_heartbeat_with_snapshot).await?;
                 last_volumes = volume_identities(&current_volumes);
-                last_ec_shards = {
-                    let store = state.store.read().unwrap();
-                    collect_ec_shard_delta_messages(&store)
-                };
+                forget_reported_ec_deletions(&mut last_ec_shards, &current_hb);
                 if tx.send(current_hb).await.is_err() {
                     return Ok(None);
                 }
             }
 
             _ = ec_tick.tick() => {
-                let current_ec_hb = collect_ec_heartbeat(config, state);
-                last_ec_shards = {
-                    let store = state.store.read().unwrap();
-                    collect_ec_shard_delta_messages(&store)
-                };
+                let (current_ec_hb, current_ec_shards) = ec_tick_pass(config, state).await?;
+                last_ec_shards = current_ec_shards;
                 if tx.send(current_ec_hb).await.is_err() {
                     return Ok(None);
                 }
@@ -527,18 +715,19 @@ async fn do_heartbeat(
                     info!("Heartbeat stopping");
                     return Ok(None);
                 }
-                let held_volumes = collect_volume_snapshot(config, state);
+                let (held_volumes, current_ec_shards) = notify_pass(config, state).await?;
                 let current_volumes = volume_identities(&held_volumes);
-                let current_ec_shards = {
-                    let store = state.store.read().unwrap();
-                    collect_ec_shard_delta_messages(&store)
-                };
 
                 let mut new_vols = Vec::new();
                 let mut del_vols = Vec::new();
 
                 for (id, vol) in &current_volumes {
-                    if !last_volumes.contains_key(id) {
+                    if let Some(previous) = last_volumes.get(id) {
+                        if previous != vol {
+                            del_vols.push(previous.to_short_message(*id));
+                            new_vols.push(vol.to_short_message(*id));
+                        }
+                    } else {
                         new_vols.push(vol.to_short_message(*id));
                     }
                 }
@@ -616,28 +805,39 @@ async fn send_deregister_heartbeat(
     state: &Arc<VolumeServerState>,
     tx: &tokio::sync::mpsc::Sender<master_pb::Heartbeat>,
 ) {
-    let empty = {
-        let store = state.store.read().unwrap();
-        // Deregister: no effective max computed, fall back to configured max.
-        let (location_uuids, disk_tags) = collect_location_metadata(&store, &[]);
-        master_pb::Heartbeat {
-            id: store.id.clone(),
-            ip: config.ip.clone(),
-            port: config.port as u32,
-            public_url: config.public_url.clone(),
-            max_file_key: 0,
-            data_center: config.data_center.clone(),
-            rack: config.rack.clone(),
-            has_no_volumes: true,
-            has_no_ec_shards: true,
-            grpc_port: config.grpc_port as u32,
-            location_uuids,
-            disk_tags,
-            ..Default::default()
+    let empty = match off_runtime(config, state, deregister_heartbeat).await {
+        Ok(empty) => empty,
+        Err(e) => {
+            warn!("Deregistration heartbeat not built: {}", e);
+            return;
         }
     };
     let _ = tx.send(empty).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+fn deregister_heartbeat(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+) -> master_pb::Heartbeat {
+    let store = state.store.read().unwrap();
+    // Deregister: no effective max computed, fall back to configured max.
+    let (location_uuids, disk_tags) = collect_location_metadata(&store, &[]);
+    master_pb::Heartbeat {
+        id: store.id.clone(),
+        ip: config.ip.clone(),
+        port: config.port as u32,
+        public_url: config.public_url.clone(),
+        max_file_key: 0,
+        data_center: config.data_center.clone(),
+        rack: config.rack.clone(),
+        has_no_volumes: true,
+        has_no_ec_shards: true,
+        grpc_port: config.grpc_port as u32,
+        location_uuids,
+        disk_tags,
+        ..Default::default()
+    }
 }
 
 fn apply_metrics_push_settings(
@@ -656,16 +856,15 @@ fn apply_metrics_push_settings(
     true
 }
 
-fn apply_storage_backends(
-    state: &VolumeServerState,
-    storage_backends: &[master_pb::StorageBackend],
-) {
+/// Registers the master's S3 storage backends in the process-wide tier
+/// registry, the single place both the tier-move handlers and `Volume` itself
+/// resolve a backend from.
+fn apply_storage_backends(storage_backends: &[master_pb::StorageBackend]) {
     if storage_backends.is_empty() {
         return;
     }
 
-    let mut registry = state.s3_tier_registry.write().unwrap();
-    let mut global_registry = crate::remote_storage::s3_tier::global_s3_tier_registry()
+    let mut registry = crate::remote_storage::s3_tier::global_s3_tier_registry()
         .write()
         .unwrap();
     for backend in storage_backends {
@@ -696,7 +895,6 @@ fn apply_storage_backends(
             backend.id.as_str()
         };
         register_s3_backend(&mut registry, backend, backend_id, &config);
-        register_s3_backend(&mut global_registry, backend, backend_id, &config);
     }
 }
 
@@ -730,7 +928,7 @@ fn parse_bool_property(value: Option<&String>) -> bool {
 /// information message the heartbeat carries. A server holding millions of
 /// volumes cannot keep a whole message for each just to notice one leave; the
 /// Go report state keeps the same fields for the same reason.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct VolumeIdentity {
     collection: String,
     disk_type: String,
@@ -738,6 +936,8 @@ struct VolumeIdentity {
     replica_placement: u32,
     ttl: u32,
     disk_id: u32,
+    read_only: bool,
+    read_only_can_delete: bool,
 }
 
 impl VolumeIdentity {
@@ -749,6 +949,8 @@ impl VolumeIdentity {
             replica_placement: v.replica_placement,
             ttl: v.ttl,
             disk_id: v.disk_id,
+            read_only: v.read_only,
+            read_only_can_delete: v.read_only_can_delete,
         }
     }
 
@@ -761,6 +963,8 @@ impl VolumeIdentity {
             ttl: self.ttl,
             disk_type: self.disk_type.clone(),
             disk_id: self.disk_id,
+            read_only: self.read_only,
+            read_only_can_delete: self.read_only_can_delete,
         }
     }
 }
@@ -774,20 +978,152 @@ fn volume_identities(
         .collect()
 }
 
+/// Runs a store pass on the blocking pool, so waiting for the store lock
+/// parks no runtime worker.
+async fn off_runtime<T: Send + 'static>(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+    pass: impl FnOnce(&HeartbeatConfig, &Arc<VolumeServerState>) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let (config, state) = (config.clone(), state.clone());
+    tokio::task::spawn_blocking(move || pass(&config, &state)).await
+}
+
+/// Applies the master's volume options; whether they changed.
+async fn volume_options_pass(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+    hb_resp: &master_pb::HeartbeatResponse,
+) -> Result<bool, tokio::task::JoinError> {
+    let hb_resp = hb_resp.clone();
+    off_runtime(config, state, move |_, state| {
+        apply_master_volume_options(&state.store.read().unwrap(), &hb_resp)
+    })
+    .await
+}
+
+/// The held volumes and EC shards a state notification is diffed from.
+async fn notify_pass(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+) -> Result<
+    (
+        Vec<master_pb::VolumeInformationMessage>,
+        HashMap<EcShardDeltaKey, master_pb::VolumeEcShardInformationMessage>,
+    ),
+    tokio::task::JoinError,
+> {
+    off_runtime(config, state, |config, state| {
+        let volumes = collect_volume_snapshot(config, state);
+        #[cfg(test)]
+        {
+            let store_id = state.store.read().unwrap().id.clone();
+            read_phase_hook::park(read_phase_hook::Point::BeforeNotifyEcRead, &store_id);
+        }
+        let shards = collect_ec_shard_delta_messages(&state.store.read().unwrap());
+        (volumes, shards)
+    })
+    .await
+}
+
+/// Go's MaybeAdjustVolumeMax: statvfs on every auto-sized disk, a stat per
+/// writable volume.
+async fn maybe_adjust_volume_max(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+) -> Result<bool, tokio::task::JoinError> {
+    off_runtime(config, state, |_, state| {
+        state.store.read().unwrap().maybe_adjust_volume_max()
+    })
+    .await
+}
+
+static EC_SHARD_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Runs `check` over the mounted EC shards on its own thread, unless the
+/// last one is still running; whether it started.
+fn start_ec_shard_check(state: &Arc<VolumeServerState>, check: fn(&[EcShardDiskCheck])) -> bool {
+    if EC_SHARD_CHECK_RUNNING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let state = state.clone();
+    // A plain thread, not spawn_blocking: runtime shutdown waits for
+    // blocking tasks, and a stat on a hung disk may never return.
+    let spawned = std::thread::Builder::new()
+        .name("ec-shard-check".into())
+        .spawn(move || {
+            let shards = state.store.read().unwrap().ec_shard_disk_checks();
+            check(&shards);
+            EC_SHARD_CHECK_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        EC_SHARD_CHECK_RUNNING.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// The EC heartbeat and the shard list later deltas are diffed against,
+/// under one guard so no mount lands between them unreported.
+async fn ec_tick_pass(
+    config: &HeartbeatConfig,
+    state: &Arc<VolumeServerState>,
+) -> Result<
+    (
+        master_pb::Heartbeat,
+        HashMap<EcShardDeltaKey, master_pb::VolumeEcShardInformationMessage>,
+    ),
+    tokio::task::JoinError,
+> {
+    start_ec_shard_check(state, |shards| {
+        Store::check_mounted_ec_shards(shards);
+    });
+    off_runtime(config, state, |config, state| {
+        let store = state.store.read().unwrap();
+        (
+            collect_ec_heartbeat(config, &store),
+            collect_ec_shard_delta_messages(&store),
+        )
+    })
+    .await
+}
+
 /// Collect volume information into a Heartbeat message.
 fn collect_heartbeat_with_snapshot(
     config: &HeartbeatConfig,
     state: &Arc<VolumeServerState>,
-) -> (master_pb::Heartbeat, Vec<master_pb::VolumeInformationMessage>) {
-    let mut store = state.store.write().unwrap();
-    let (ec_shards, deleted_ec_shards) = store.delete_expired_ec_volumes();
-    build_heartbeat_with_ec_status(
-        config,
-        &mut store,
-        deleted_ec_shards,
-        ec_shards.is_empty(),
-        true,
-    )
+) -> (
+    master_pb::Heartbeat,
+    Vec<master_pb::VolumeInformationMessage>,
+) {
+    let (_, expired_ec, mut deleted_ec_shards) =
+        state.store.read().unwrap().find_expired_ec_volumes();
+    if !expired_ec.is_empty() {
+        deleted_ec_shards.extend(
+            state
+                .store
+                .write()
+                .unwrap()
+                .remove_expired_ec_volumes(expired_ec)
+                .0,
+        );
+    }
+    #[cfg(test)]
+    {
+        let store_id = state.store.read().unwrap().id.clone();
+        read_phase_hook::park(read_phase_hook::Point::BeforeVolumePass, &store_id);
+    }
+    let (heartbeat, volumes, actions) = {
+        let store = state.store.read().unwrap();
+        #[cfg(test)]
+        read_phase_hook::park(read_phase_hook::Point::VolumePass, &store.id);
+        // Taken with the volume list: a shard mounted since the EC phase must
+        // not go out as "no EC shards", which clears it on the master.
+        let has_no_ec_shards = !has_reportable_ec_shards(&store);
+        build_heartbeat_with_ec_status(config, &store, deleted_ec_shards, has_no_ec_shards, true)
+    };
+    apply_volume_actions(state, actions);
+    (heartbeat, volumes)
 }
 
 /// Lists the volumes the server holds without touching reporting state or
@@ -797,8 +1133,102 @@ fn collect_volume_snapshot(
     config: &HeartbeatConfig,
     state: &Arc<VolumeServerState>,
 ) -> Vec<master_pb::VolumeInformationMessage> {
-    let mut store = state.store.write().unwrap();
-    build_heartbeat_with_ec_status(config, &mut store, Vec::new(), true, false).1
+    let (_, volumes, actions) = build_heartbeat_with_ec_status(
+        config,
+        &state.store.read().unwrap(),
+        Vec::new(),
+        true,
+        false,
+    );
+    apply_volume_actions(state, actions);
+    volumes
+}
+
+/// Store changes a heartbeat pass decides on under the read lock, applied
+/// under a short write lock afterwards. Entries are (disk index, volume id).
+#[derive(Default)]
+struct VolumeActions {
+    delete_expired: Vec<(usize, VolumeId)>,
+    quarantine: Vec<(usize, VolumeId)>,
+}
+
+fn apply_volume_actions(state: &VolumeServerState, actions: VolumeActions) {
+    if actions.delete_expired.is_empty() && actions.quarantine.is_empty() {
+        return;
+    }
+    apply_volume_actions_to(&mut state.store.write().unwrap(), actions);
+}
+
+/// Each target is re-checked: it may have been written to, replaced or removed
+/// since the read pass chose it.
+fn apply_volume_actions_to(store: &mut Store, actions: VolumeActions) {
+    let volume_size_limit = store.volume_size_limit.load(Ordering::Relaxed);
+    for (disk_id, vid) in actions.delete_expired {
+        let Some(loc) = store.locations.get_mut(disk_id) else {
+            continue;
+        };
+        let still_expired = loc.find_volume(vid).is_some_and(|vol| {
+            !vol.should_quarantine()
+                && vol.is_expired(vol.collect_status().dat_file_size, volume_size_limit)
+                && vol.is_expired_long_enough(MAX_TTL_VOLUME_REMOVAL_DELAY)
+        });
+        if still_expired {
+            let _ = loc.delete_volume(vid, false, false, false);
+        }
+    }
+    for (disk_id, vid) in actions.quarantine {
+        if let Some(vol) = store
+            .locations
+            .get_mut(disk_id)
+            .and_then(|loc| loc.find_volume(vid))
+            && vol.should_quarantine()
+        {
+            vol.set_no_write_or_delete(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_phase_hook {
+    use std::sync::Mutex;
+    use std::sync::mpsc::Receiver;
+    use tokio::sync::oneshot::Sender;
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(super) enum Point {
+        /// Between the EC phase and the volume pass, holding no lock.
+        BeforeVolumePass,
+        /// Inside the volume pass, holding the store read lock.
+        VolumePass,
+        /// Between the notify branch's volume snapshot and its EC read.
+        BeforeNotifyEcRead,
+    }
+
+    type Park = (Point, String, Sender<()>, Receiver<()>);
+    static ARMED: Mutex<Vec<Park>> = Mutex::new(Vec::new());
+
+    /// Parks the next pass over the store with this id at `point`, announcing
+    /// itself on `entered` and waiting until `release` is dropped.
+    pub(super) fn arm(point: Point, store_id: &str, entered: Sender<()>, release: Receiver<()>) {
+        ARMED
+            .lock()
+            .unwrap()
+            .push((point, store_id.to_string(), entered, release));
+    }
+
+    pub(super) fn park(point: Point, store_id: &str) {
+        let armed = {
+            let mut armed = ARMED.lock().unwrap();
+            armed
+                .iter()
+                .position(|(p, id, _, _)| *p == point && !id.is_empty() && id == store_id)
+                .map(|i| armed.swap_remove(i))
+        };
+        if let Some((_, _, entered, release)) = armed {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
 }
 
 /// The heartbeat alone, without the volume snapshot the send loop pairs it
@@ -841,24 +1271,42 @@ fn collect_location_metadata(
     (location_uuids, disk_tags)
 }
 
+/// Whether a heartbeat would report any EC shard: Go's non-empty
+/// `ecVolumeMessages` from `deleteExpiredEcVolumes`.
+fn has_reportable_ec_shards(store: &Store) -> bool {
+    store.locations.iter().any(|loc| {
+        loc.ec_volumes().any(|(_, ec_vol)| {
+            !ec_vol.is_time_to_destroy()
+                && !ec_vol.should_quarantine()
+                && ec_vol.shards.iter().any(Option::is_some)
+        })
+    })
+}
+
 #[cfg(test)]
 fn build_heartbeat(config: &HeartbeatConfig, store: &mut Store) -> master_pb::Heartbeat {
     let has_no_ec_shards = collect_live_ec_shards(store, false).is_empty();
-    build_heartbeat_with_ec_status(config, store, Vec::new(), has_no_ec_shards, true).0
+    let (heartbeat, _, actions) =
+        build_heartbeat_with_ec_status(config, store, Vec::new(), has_no_ec_shards, true);
+    apply_volume_actions_to(store, actions);
+    heartbeat
 }
 
-/// Returns the heartbeat to send and, separately, every volume held. The
-/// caller derives mount and unmount deltas by diffing successive snapshots, so
-/// it must not be handed the partial list a heartbeat may carry.
+/// Returns the heartbeat to send, every volume held, and the store changes
+/// the pass decided on. The caller derives mount and unmount deltas by diffing
+/// successive snapshots, so it must not be handed the partial list a heartbeat
+/// may carry.
 fn build_heartbeat_with_ec_status(
     config: &HeartbeatConfig,
-    store: &mut Store,
+    store: &Store,
     deleted_ec_shards: Vec<master_pb::VolumeEcShardInformationMessage>,
     has_no_ec_shards: bool,
     commit_report: bool,
-) -> (master_pb::Heartbeat, Vec<master_pb::VolumeInformationMessage>) {
-    const MAX_TTL_VOLUME_REMOVAL_DELAY: u32 = 10;
-
+) -> (
+    master_pb::Heartbeat,
+    Vec<master_pb::VolumeInformationMessage>,
+    VolumeActions,
+) {
     #[derive(Default)]
     struct ReadOnlyCounts {
         is_read_only: u32,
@@ -872,6 +1320,7 @@ fn build_heartbeat_with_ec_status(
     // master can tell whether applying what it was sent leaves it current.
     // Volumes skipped below -- quarantined, phantom, expired -- are in neither.
     let mut volume_digest: u64 = 0;
+    let mut quarantined_volumes: u32 = 0;
     let (send_full_list, report_generation, report_pass) = store.volume_report.begin();
     let mut changed_volumes = Vec::new();
     let mut max_file_key = NeedleId(0);
@@ -887,16 +1336,16 @@ fn build_heartbeat_with_ec_status(
 
     // Per-disk effective max for DiskTag, captured alongside the per-type sum.
     let mut disk_max_by_id = vec![0i32; store.locations.len()];
+    let mut actions = VolumeActions::default();
 
-    for (disk_id, loc) in store.locations.iter_mut().enumerate() {
+    for (disk_id, loc) in store.locations.iter().enumerate() {
         let disk_type_str = loc.disk_type.to_string();
         let mut effective_max_count = loc.max_volume_count.load(Ordering::Relaxed);
-        if loc.is_disk_space_low.load(Ordering::Relaxed) {
+        if loc.is_disk_space_low.load(Ordering::Relaxed) || loc.read_only_mount {
             let used_slots = loc.volumes_len() as i32
-                + ((loc.ec_shard_count()
-                    + crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT
-                    - 1)
-                    / crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT)
+                + loc
+                    .ec_shard_count()
+                    .div_ceil(crate::storage::erasure_coding::ec_shard::DATA_SHARDS_COUNT)
                     as i32;
             effective_max_count = used_slots;
         }
@@ -913,19 +1362,27 @@ fn build_heartbeat_with_ec_status(
         *disk_free_bytes.entry(disk_type_str).or_insert(0) +=
             loc.disk_free_bytes.load(Ordering::Relaxed);
 
-        let mut delete_vids = Vec::new();
         for (_, vol) in loc.iter_volumes() {
-            let cur_max = vol.max_file_key();
-            if cur_max > max_file_key {
-                max_file_key = cur_max;
+            let status = vol.collect_status();
+            if status.max_file_key > max_file_key {
+                max_file_key = status.max_file_key;
             }
 
-            let volume_size = vol.dat_file_size().unwrap_or(0);
+            let volume_size = status.dat_file_size;
             let mut should_delete_volume = false;
 
-            if vol.last_io_error().is_some() {
-                delete_vids.push(vol.id);
-                should_delete_volume = true;
+            if vol.should_quarantine() {
+                let (_, io_count, io_quarantined) = vol.get_io_error_state();
+                if !io_quarantined {
+                    vol.mark_io_quarantined();
+                    warn!(
+                        "Volume {} quarantined after {} consecutive IO errors",
+                        vol.id.0, io_count
+                    );
+                }
+                quarantined_volumes += 1;
+                actions.quarantine.push((disk_id, vol.id));
+                continue;
             } else if !vol.is_expired(volume_size, volume_size_limit) {
                 // Detect phantom volumes: the .dat was unlinked from disk but is still
                 // held open as a deleted FD, so the volume keeps serving and heartbeating
@@ -933,35 +1390,49 @@ fn build_heartbeat_with_ec_status(
                 // whose .dat legitimately lives in cloud storage. Only a present .dat is
                 // cached for 30s; a missing one is re-checked every heartbeat so the volume
                 // stays suppressed until the file returns. See issues/10004
-                if vol.file_count() > 0 && !vol.has_remote_file {
+                if status.file_count > 0 && !vol.has_remote_file() {
                     const DISK_CHECK_INTERVAL_NS: i64 = 30 * 1_000_000_000;
                     let now_ns = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or(Duration::ZERO)
                         .as_nanos() as i64;
-                    if now_ns - vol.last_disk_check_ns.load(Ordering::Relaxed) > DISK_CHECK_INTERVAL_NS {
-                        if !Path::new(&vol.file_name(".dat")).exists() {
-                            warn!("Volume {}: data file {} missing (held open as deleted FD) - not reporting to master", vol.id.0, vol.file_name(".dat"));
+                    if now_ns - vol.last_disk_check_ns.load(Ordering::Relaxed)
+                        > DISK_CHECK_INTERVAL_NS
+                    {
+                        let (missing, settled) = vol.data_file_missing();
+                        if missing {
+                            warn!(
+                                "Volume {}: data file {} missing (held open as deleted FD) - not reporting to master",
+                                vol.id.0,
+                                vol.file_name(".dat")
+                            );
                             continue;
                         }
-                        vol.last_disk_check_ns.store(now_ns, Ordering::Relaxed);
+                        if settled {
+                            vol.last_disk_check_ns.store(now_ns, Ordering::Relaxed);
+                        }
                     }
                 }
 
                 let (remote_storage_name, remote_storage_key) = vol.remote_storage_name_key();
+                let (read_only, read_only_can_delete) = vol.reported_read_only();
                 let volume_message = master_pb::VolumeInformationMessage {
                     id: vol.id.0,
                     size: volume_size,
                     collection: vol.collection.clone(),
-                    file_count: vol.file_count() as u64,
-                    delete_count: vol.deleted_count() as u64,
-                    deleted_byte_count: vol.deleted_size(),
-                    read_only: vol.is_read_only(),
-                    replica_placement: vol.super_block.replica_placement.to_byte() as u32,
-                    version: vol.super_block.version.0 as u32,
-                    ttl: vol.super_block.ttl.to_u32(),
-                    compact_revision: vol.super_block.compaction_revision as u32,
-                    modified_at_second: vol.last_modified_ts() as i64,
+                    file_count: status.file_count as u64,
+                    delete_count: status.deleted_count as u64,
+                    deleted_byte_count: status.deleted_size,
+                    read_only,
+                    read_only_can_delete,
+                    replica_placement: vol.super_block().replica_placement.to_byte() as u32,
+                    version: vol.super_block().version.0 as u32,
+                    ttl: vol.super_block().ttl.to_u32(),
+                    compact_revision: status.compaction_revision as u32,
+                    // The .dat mtime, as Go reports: the shell's quiet-period
+                    // gates read this as "last touched", which a delete has to
+                    // count towards even though the TTL clock ignores it.
+                    modified_at_second: status.dat_file_mod_time as i64,
                     disk_type: loc.disk_type.to_string(),
                     disk_id: disk_id as u32,
                     remote_storage_name,
@@ -982,7 +1453,7 @@ fn build_heartbeat_with_ec_status(
                 }
                 volumes.push(volume_message);
             } else if vol.is_expired_long_enough(MAX_TTL_VOLUME_REMOVAL_DELAY) {
-                delete_vids.push(vol.id);
+                actions.delete_expired.push((disk_id, vol.id));
                 should_delete_volume = true;
             }
 
@@ -992,7 +1463,7 @@ fn build_heartbeat_with_ec_status(
             if !should_delete_volume {
                 let entry = disk_sizes.entry(vol.collection.clone()).or_insert((0, 0));
                 entry.0 += volume_size;
-                entry.1 += vol.deleted_size();
+                entry.1 += status.deleted_size;
             }
 
             // An entry here is what says the collection is still on this
@@ -1012,11 +1483,6 @@ fn build_heartbeat_with_ec_status(
                     }
                 }
             }
-
-        }
-
-        for vid in delete_vids {
-            let _ = loc.delete_volume(vid, false, false);
         }
     }
 
@@ -1074,6 +1540,23 @@ fn build_heartbeat_with_ec_status(
     };
     let (location_uuids, disk_tags) = collect_location_metadata(store, &disk_max_by_id);
 
+    let mut quarantined_ec_shards: u32 = 0;
+    for loc in &store.locations {
+        for (_, ec_vol) in loc.ec_volumes() {
+            let (_, _, quarantined) = ec_vol.get_io_error_state();
+            if quarantined {
+                quarantined_ec_shards += ec_vol.shard_count() as u32;
+            }
+        }
+    }
+
+    crate::metrics::IO_QUARANTINE_GAUGE
+        .with_label_values(&["volume"])
+        .set(quarantined_volumes as i64);
+    crate::metrics::IO_QUARANTINE_GAUGE
+        .with_label_values(&["ec_shard"])
+        .set(quarantined_ec_shards as i64);
+
     let heartbeat = master_pb::Heartbeat {
         id: store.id.clone(),
         ip: config.ip.clone(),
@@ -1095,9 +1578,11 @@ fn build_heartbeat_with_ec_status(
         grpc_port: config.grpc_port as u32,
         location_uuids,
         disk_tags,
+        max_volume_id_seen: store.max_volume_id_seen(),
+        last_seen_topology_id: store.last_seen_topology_id(),
         ..Default::default()
     };
-    (heartbeat, volumes)
+    (heartbeat, volumes, actions)
 }
 
 fn collect_live_ec_shards(
@@ -1109,6 +1594,10 @@ fn collect_live_ec_shards(
 
     for (disk_id, loc) in store.locations.iter().enumerate() {
         for (_, ec_vol) in loc.ec_volumes() {
+            let (_, _, quarantined) = ec_vol.get_io_error_state();
+            if quarantined {
+                continue;
+            }
             for message in ec_vol.to_volume_ec_shard_information_messages(disk_id as u32) {
                 if update_metrics {
                     let total_size: u64 = message
@@ -1143,9 +1632,8 @@ fn collect_live_ec_shards(
 }
 
 /// Collect EC shard information into a Heartbeat message.
-fn collect_ec_heartbeat(config: &HeartbeatConfig, state: &Arc<VolumeServerState>) -> master_pb::Heartbeat {
-    let store = state.store.read().unwrap();
-    let ec_shards = collect_live_ec_shards(&store, true);
+fn collect_ec_heartbeat(config: &HeartbeatConfig, store: &Store) -> master_pb::Heartbeat {
+    let ec_shards = collect_live_ec_shards(store, true);
 
     let has_no = ec_shards.is_empty();
     master_pb::Heartbeat {
@@ -1166,17 +1654,17 @@ mod tests {
     use crate::config::MinFreeSpace;
     use crate::config::ReadMode;
     use crate::metrics::{
-        DISK_SIZE_GAUGE, DISK_SIZE_LABEL_DELETED_BYTES, DISK_SIZE_LABEL_EC,
-        DISK_SIZE_LABEL_NORMAL, READ_ONLY_LABEL_IS_DISK_SPACE_LOW,
-        READ_ONLY_LABEL_IS_READ_ONLY, READ_ONLY_LABEL_NO_WRITE_CAN_DELETE,
-        READ_ONLY_LABEL_NO_WRITE_OR_DELETE, READ_ONLY_VOLUME_GAUGE,
+        DISK_SIZE_GAUGE, DISK_SIZE_LABEL_DELETED_BYTES, DISK_SIZE_LABEL_EC, DISK_SIZE_LABEL_NORMAL,
+        READ_ONLY_LABEL_IS_DISK_SPACE_LOW, READ_ONLY_LABEL_IS_READ_ONLY,
+        READ_ONLY_LABEL_NO_WRITE_CAN_DELETE, READ_ONLY_LABEL_NO_WRITE_OR_DELETE,
+        READ_ONLY_VOLUME_GAUGE,
     };
-    use crate::remote_storage::s3_tier::S3TierRegistry;
     use crate::security::{Guard, SigningKey};
     use crate::storage::needle_map::NeedleMapKind;
-    use crate::storage::types::{DiskType, Version, VolumeId};
-    use std::sync::atomic::Ordering;
+    use crate::storage::types::{DiskType, VolumeId};
+    use crate::storage::volume::VolumeSpec;
     use std::sync::RwLock;
+    use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_config() -> HeartbeatConfig {
@@ -1217,12 +1705,13 @@ mod tests {
             rack: String::new(),
             file_size_limit_bytes: 0,
             maintenance_byte_per_second: 0,
+            vacuum_commit_slots: None,
+            vacuum_commits_waiting: std::sync::atomic::AtomicU32::new(0),
             is_heartbeating: std::sync::atomic::AtomicBool::new(false),
             has_master: true,
             pre_stop_seconds: 0,
             volume_state_notify: tokio::sync::Notify::new(),
             write_queue: std::sync::OnceLock::new(),
-            s3_tier_registry: std::sync::RwLock::new(S3TierRegistry::new()),
             read_mode: ReadMode::Local,
             allow_untrusted_remote_endpoints: false,
             master_url: String::new(),
@@ -1241,6 +1730,11 @@ mod tests {
             security_file: String::new(),
             cli_white_list: vec![],
             state_file_path: String::new(),
+            ec_lifecycle_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ec_decodes_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            volume_copies_in_flight: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            ec_decode_tail: std::sync::Mutex::new(std::collections::HashSet::new()),
+            ec_decode_tail_notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -1254,7 +1748,10 @@ mod tests {
     fn test_to_grpc_address_explicit_grpc_port() {
         // host:port.grpcPort form — gRPC port is what's after the dot.
         assert_eq!(to_grpc_address("10.85.183.6:5300.6300"), "10.85.183.6:6300");
-        assert_eq!(to_grpc_address("master.local:9333.19333"), "master.local:19333");
+        assert_eq!(
+            to_grpc_address("master.local:9333.19333"),
+            "master.local:19333"
+        );
     }
 
     #[test]
@@ -1262,6 +1759,26 @@ mod tests {
         assert_eq!(to_grpc_address(""), "");
         assert_eq!(to_grpc_address("no-port"), "no-port");
         assert_eq!(to_grpc_address("host:not-a-port"), "host:not-a-port");
+    }
+
+    // Mirrors Go's TestMastersAskingLast: the just-lost master is asked last
+    // so an unreachable one cannot spend the whole refresh budget.
+    #[test]
+    fn test_masters_asking_last() {
+        let seeds = vec![
+            "a:9333".to_string(),
+            "b:9333".to_string(),
+            "c:9333".to_string(),
+        ];
+        assert_eq!(
+            masters_asking_last(&seeds, "a:9333.19333"),
+            vec![
+                "b:9333".to_string(),
+                "c:9333".to_string(),
+                "a:9333".to_string()
+            ]
+        );
+        assert_eq!(masters_asking_last(&seeds[..2], ""), seeds[..2]);
     }
 
     #[test]
@@ -1284,12 +1801,11 @@ mod tests {
         store
             .add_volume(
                 VolumeId(7),
-                "pics",
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "pics",
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1308,7 +1824,10 @@ mod tests {
             heartbeat.disk_tags[0].tags,
             vec!["fast".to_string(), "ssd".to_string()]
         );
-        assert_eq!(heartbeat.disk_tags[0].r#type, DiskType::HardDrive.to_string());
+        assert_eq!(
+            heartbeat.disk_tags[0].r#type,
+            DiskType::HardDrive.to_string()
+        );
         assert_eq!(heartbeat.disk_tags[0].max_volume_count, 3);
     }
 
@@ -1331,12 +1850,11 @@ mod tests {
         store
             .add_volume(
                 VolumeId(7),
-                "pics",
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "pics",
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1347,7 +1865,47 @@ mod tests {
 
         let heartbeat = build_heartbeat(&test_config(), &mut store);
         assert_eq!(heartbeat.disk_tags[0].max_volume_count, 1);
-        assert_eq!(heartbeat.max_volume_counts[&DiskType::HardDrive.to_string()], 1);
+        assert_eq!(
+            heartbeat.max_volume_counts[&DiskType::HardDrive.to_string()],
+            1
+        );
+    }
+
+    #[test]
+    fn test_build_heartbeat_low_disk_volume_reports_can_delete() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                3,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                vec![],
+            )
+            .unwrap();
+        store
+            .add_volume(VolumeId(7), DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        store.locations[0]
+            .is_disk_space_low
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let heartbeat = build_heartbeat(&test_config(), &mut store);
+        assert!(heartbeat.volumes[0].read_only);
+        assert!(heartbeat.volumes[0].read_only_can_delete);
+
+        store
+            .find_volume(VolumeId(7))
+            .unwrap()
+            .1
+            .set_no_write_or_delete(true);
+        let heartbeat = build_heartbeat(&test_config(), &mut store);
+        assert!(heartbeat.volumes[0].read_only);
+        assert!(!heartbeat.volumes[0].read_only_can_delete);
     }
 
     #[test]
@@ -1394,12 +1952,11 @@ mod tests {
             store
                 .add_volume(
                     VolumeId(id),
-                    "pics",
-                    None,
-                    None,
-                    0,
                     DiskType::HardDrive,
-                    Version::current(),
+                    &VolumeSpec {
+                        collection: "pics",
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
         }
@@ -1448,12 +2005,11 @@ mod tests {
         store
             .add_volume(
                 VolumeId(3),
-                "pics",
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "pics",
+                    ..Default::default()
+                },
             )
             .unwrap();
 
@@ -1509,18 +2065,17 @@ mod tests {
         store
             .add_volume(
                 VolumeId(3),
-                "pics",
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "pics",
+                    ..Default::default()
+                },
             )
             .unwrap();
 
         // What the notify path does: collect a snapshot, send a message of its own.
         let snapshot =
-            build_heartbeat_with_ec_status(&test_config(), &mut store, Vec::new(), true, false).1;
+            build_heartbeat_with_ec_status(&test_config(), &store, Vec::new(), true, false).1;
         assert_eq!(snapshot.len(), 3);
 
         let heartbeat = build_heartbeat(&test_config(), &mut store);
@@ -1552,12 +2107,11 @@ mod tests {
             store
                 .add_volume(
                     vid,
-                    "pics",
-                    None,
-                    None,
-                    0,
                     DiskType::HardDrive,
-                    Version::current(),
+                    &VolumeSpec {
+                        collection: "pics",
+                        ..Default::default()
+                    },
                 )
                 .unwrap();
         }
@@ -1565,10 +2119,9 @@ mod tests {
         let heartbeat = build_heartbeat(&test_config(), &mut store);
         assert_eq!(heartbeat.volumes.len(), 2);
 
-        let expected = heartbeat
-            .volumes
-            .iter()
-            .fold(0u64, |acc, m| acc ^ crate::storage::volume_report_hash::report_hash(m));
+        let expected = heartbeat.volumes.iter().fold(0u64, |acc, m| {
+            acc ^ crate::storage::volume_report_hash::report_hash(m)
+        });
         assert_eq!(heartbeat.volume_digest, Some(expected));
         assert_ne!(heartbeat.volume_digest, Some(0));
     }
@@ -1592,12 +2145,11 @@ mod tests {
         store
             .add_volume(
                 VolumeId(17),
-                "heartbeat_metrics_case",
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "heartbeat_metrics_case",
+                    ..Default::default()
+                },
             )
             .unwrap();
         store.locations[0]
@@ -1605,10 +2157,11 @@ mod tests {
             .store(true, Ordering::Relaxed);
 
         {
-            let (_, volume) = store.find_volume_mut(VolumeId(17)).unwrap();
+            let (_, volume) = store.find_volume(VolumeId(17)).unwrap();
             volume.set_read_only().unwrap();
-            volume.volume_info.files.push(Default::default());
-            volume.refresh_remote_write_mode().unwrap();
+            volume
+                .update_remote_files(|files| files.push(Default::default()))
+                .unwrap();
         }
 
         let heartbeat = build_heartbeat(&test_config(), &mut store);
@@ -1663,10 +2216,9 @@ mod tests {
             .iter()
             .flat_map(|family| family.get_metric().to_vec())
             .filter(|metric| {
-                metric
-                    .get_label()
-                    .iter()
-                    .any(|label| label.get_name() == "collection" && label.get_value() == collection)
+                metric.get_label().iter().any(|label| {
+                    label.get_name() == "collection" && label.get_value() == collection
+                })
             })
             .count()
     }
@@ -1696,16 +2248,15 @@ mod tests {
         store
             .add_volume(
                 VolumeId(21),
-                collection,
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection,
+                    ..Default::default()
+                },
             )
             .unwrap();
         {
-            let (_, volume) = store.find_volume_mut(VolumeId(21)).unwrap();
+            let (_, volume) = store.find_volume(VolumeId(21)).unwrap();
             volume.set_read_only().unwrap();
         }
 
@@ -1717,7 +2268,7 @@ mod tests {
             1.0
         );
 
-        assert!(store.unmount_volume(VolumeId(21)));
+        assert!(store.unmount_volume(VolumeId(21)).unwrap());
         build_heartbeat(&test_config(), &mut store);
 
         assert_eq!(
@@ -1788,19 +2339,23 @@ mod tests {
 
         let shard_path = format!("{}/ec_metrics_case_27.ec00", dir);
         std::fs::write(&shard_path, b"ec-shard").unwrap();
+        // An EC volume needs its .ecx to mount.
+        std::fs::write(format!("{}/ec_metrics_case_27.ecx", dir), [0u8; 16]).unwrap();
         store.locations[0]
             .mount_ec_shards(VolumeId(27), "ec_metrics_case", &[0], "")
             .unwrap();
 
         let state = test_state_with_store(store);
-        let heartbeat = collect_ec_heartbeat(&test_config(), &state);
+        let heartbeat = collect_ec_heartbeat(&test_config(), &state.store.read().unwrap());
 
         assert_eq!(heartbeat.ec_shards.len(), 1);
         assert!(!heartbeat.has_no_ec_shards);
         assert_eq!(heartbeat.ec_shards[0].disk_id, 0);
         assert_eq!(
             heartbeat.ec_shards[0].disk_type,
-            state.store.read().unwrap().locations[0].disk_type.to_string()
+            state.store.read().unwrap().locations[0]
+                .disk_type
+                .to_string()
         );
         assert_eq!(heartbeat.ec_shards[0].ec_index_bits, 1);
         assert_eq!(heartbeat.ec_shards[0].shard_sizes, vec![8]);
@@ -1830,6 +2385,8 @@ mod tests {
             .unwrap();
 
         std::fs::write(format!("{}/expired_heartbeat_ec_31.ec00", dir), b"expired").unwrap();
+        // An EC volume needs its .ecx to mount.
+        std::fs::write(format!("{}/expired_heartbeat_ec_31.ecx", dir), [0u8; 16]).unwrap();
         store.locations[0]
             .mount_ec_shards(VolumeId(31), "expired_heartbeat_ec", &[0], "")
             .unwrap();
@@ -1867,16 +2424,17 @@ mod tests {
         store
             .add_volume(
                 VolumeId(41),
-                "expired_volume_case",
-                None,
-                Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
-                1024,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "expired_volume_case",
+                    ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                    preallocate: 1024,
+                    ..Default::default()
+                },
             )
             .unwrap();
         let dat_path = {
-            let (_, volume) = store.find_volume_mut(VolumeId(41)).unwrap();
+            let (_, volume) = store.find_volume(VolumeId(41)).unwrap();
             volume.set_last_io_error_for_test(None);
             volume.set_last_modified_ts_for_test(
                 SystemTime::now()
@@ -1923,21 +2481,1064 @@ mod tests {
         store
             .add_volume(
                 VolumeId(51),
-                "io_error_case",
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "io_error_case",
+                    ..Default::default()
+                },
             )
             .unwrap();
-        let (_, volume) = store.find_volume_mut(VolumeId(51)).unwrap();
+        let (_, volume) = store.find_volume(VolumeId(51)).unwrap();
         volume.set_last_io_error_for_test(Some("input/output error"));
 
         let heartbeat = build_heartbeat(&test_config(), &mut store);
 
+        // A sustained IO error quarantines the volume: it stays mounted
+        // (so healthz can observe the quarantine state) but is not
+        // advertised to the master.
         assert!(heartbeat.volumes.is_empty());
-        assert!(!store.has_volume(VolumeId(51)));
+        assert!(store.has_volume(VolumeId(51)));
+        let (_, volume) = store.find_volume(VolumeId(51)).unwrap();
+        assert!(volume.is_no_write_or_delete());
+    }
+
+    // A master that is down is redialed after about a second for a pulse after
+    // the stream to it was lost, since a restarting master is usually back by
+    // then, and at the pulse pace once the loss is older. Mirrors Go's
+    // TestHeartbeatOnceKeepsPulseBackoffOnceLossIsOld.
+    #[tokio::test]
+    async fn test_heartbeat_once_redials_promptly_only_for_a_pulse_after_a_loss() {
+        // Closing each connection fails every dial at once, where Windows takes
+        // about two seconds to refuse a closed port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                drop(conn);
+            }
+        });
+        let down = format!("127.0.0.1:{}.{}", port, port);
+        let pulse = Duration::from_secs(3);
+        let mut config = test_config();
+        config.master_addresses = vec![down.clone()];
+        config.pulse_seconds = pulse.as_secs();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+
+        for (lost_ago, prompt) in [(Duration::ZERO, true), (pulse, false)] {
+            let mut leader_lost_at = Some(tokio::time::Instant::now() - lost_ago);
+            let mut duplicate_retry_count = 0;
+            let started = tokio::time::Instant::now();
+            heartbeat_once(
+                &config,
+                &state,
+                &down,
+                pulse,
+                &mut shutdown_rx,
+                &mut leader_lost_at,
+                &mut duplicate_retry_count,
+            )
+            .await;
+            let elapsed = started.elapsed();
+            if prompt {
+                assert!(
+                    elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(2),
+                    "redial right after a loss took {:?}",
+                    elapsed
+                );
+            } else {
+                assert!(
+                    elapsed >= Duration::from_millis(2500),
+                    "redial a pulse after a loss took {:?}",
+                    elapsed
+                );
+            }
+        }
+    }
+
+    /// A master that confirms each heartbeat stream and then ends it, the way
+    /// one killed right after registering this server looks. It answers
+    /// nothing else, so no peer names a leader.
+    #[derive(Clone)]
+    struct DroppingLeader;
+
+    impl tonic::server::NamedService for DroppingLeader {
+        const NAME: &'static str = "master_pb.Seaweed";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for DroppingLeader {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            Box::pin(async move {
+                if req.uri().path() != "/master_pb.Seaweed/SendHeartbeat" {
+                    return Ok(tonic::Status::unimplemented("").into_http());
+                }
+                let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                Ok(grpc.streaming(ConfirmThenDrop, req).await)
+            })
+        }
+    }
+
+    struct ConfirmThenDrop;
+
+    impl tonic::server::StreamingService<master_pb::Heartbeat> for ConfirmThenDrop {
+        type Response = master_pb::HeartbeatResponse;
+        type ResponseStream = tokio_stream::Iter<
+            std::vec::IntoIter<Result<master_pb::HeartbeatResponse, tonic::Status>>,
+        >;
+        type Future =
+            tonic::codegen::BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+
+        fn call(
+            &mut self,
+            request: tonic::Request<tonic::Streaming<master_pb::Heartbeat>>,
+        ) -> Self::Future {
+            Box::pin(async move {
+                let _ = request.into_inner().message().await;
+                Ok(tonic::Response::new(tokio_stream::iter(vec![
+                    Ok(master_pb::HeartbeatResponse {
+                        volume_size_limit: 1 << 30,
+                        ..Default::default()
+                    }),
+                    Err(tonic::Status::unavailable("master stopped")),
+                ])))
+            })
+        }
+    }
+
+    // A server registered long ago whose master just dropped the stream
+    // redials after about a second, not a pulse. Mirrors Go's
+    // TestHeartbeatOnceRedialsPromptlyAfterLosingRegisteredStream.
+    #[tokio::test]
+    async fn test_heartbeat_once_redials_promptly_after_losing_a_registered_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let master = format!("127.0.0.1:{}.{}", port, port);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(DroppingLeader)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let pulse = Duration::from_secs(3);
+        let mut config = test_config();
+        config.master_addresses = vec![master.clone()];
+        config.pulse_seconds = pulse.as_secs();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let (_shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
+        let registered_long_ago = tokio::time::Instant::now() - 10 * pulse;
+        let mut leader_lost_at = Some(registered_long_ago);
+        let mut duplicate_retry_count = 0;
+
+        let started = tokio::time::Instant::now();
+        heartbeat_once(
+            &config,
+            &state,
+            &master,
+            pulse,
+            &mut shutdown_rx,
+            &mut leader_lost_at,
+            &mut duplicate_retry_count,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            leader_lost_at.is_some_and(|at| at >= started),
+            "the end of the confirmed stream was not recorded"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(2),
+            "redial after losing a registered stream took {:?}",
+            elapsed
+        );
+    }
+
+    // The pass only reads the store, so it must not shut out the readers that
+    // serve traffic while it stats every volume.
+    #[tokio::test]
+    async fn test_heartbeat_collection_leaves_the_store_readable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut store = reporting_store(temp_dir.path().to_str().unwrap(), 2);
+        store.id = "heartbeat-read-phase-park".to_string();
+        let state = test_state_with_store(store);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        read_phase_hook::arm(
+            read_phase_hook::Point::VolumePass,
+            "heartbeat-read-phase-park",
+            entered_tx,
+            release_rx,
+        );
+        let collection = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                off_runtime(&test_config(), &state, collect_heartbeat_with_snapshot).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the pass never reached its read phase")
+            .unwrap();
+
+        let readable = state.store.try_read().is_ok();
+        drop(release_tx);
+        let (heartbeat, volumes) = collection.await.unwrap().unwrap();
+
+        assert!(readable, "a parked heartbeat pass shut out store readers");
+        assert_eq!(heartbeat.volumes.len(), 2);
+        assert_eq!(volumes.len(), 2);
+    }
+
+    /// Holds the store write lock on another thread until `release` is
+    /// dropped, or for 3s so a parked runtime fails the test instead of
+    /// hanging it. The flag turns true just before the lock is let go.
+    fn hold_store_write_lock(
+        state: &Arc<VolumeServerState>,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (state, released) = (state.clone(), released.clone());
+            std::thread::spawn(move || {
+                let guard = state.store.write().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                released.store(true, Ordering::SeqCst);
+                drop(guard);
+            })
+        };
+        held_rx.recv().unwrap();
+        (release_tx, released, writer)
+    }
+
+    // The heartbeat task shares a worker with other tasks; on this
+    // single-threaded runtime, a pass that waits for the store on the worker
+    // stops everything else until the writer lets go.
+    #[tokio::test]
+    async fn test_ec_tick_pass_waits_for_the_store_off_the_runtime() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let mut store = reporting_store(dir, 0);
+        std::fs::write(format!("{}/ec_tick_off_runtime_41.ec00", dir), b"shard").unwrap();
+        std::fs::write(format!("{}/ec_tick_off_runtime_41.ecx", dir), [0u8; 16]).unwrap();
+        store.locations[0]
+            .mount_ec_shards(VolumeId(41), "ec_tick_off_runtime", &[0], "")
+            .unwrap();
+        let state = test_state_with_store(store);
+
+        let (release, released, writer) = hold_store_write_lock(&state);
+        let pass = {
+            let state = state.clone();
+            tokio::spawn(async move { ec_tick_pass(&test_config(), &state).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ran_while_held = !released.load(Ordering::SeqCst);
+        drop(release);
+        writer.join().unwrap();
+        let (heartbeat, shards) = pass.await.unwrap().unwrap();
+
+        assert!(
+            ran_while_held,
+            "the EC pass parked the runtime on the store lock"
+        );
+        assert_eq!(heartbeat.ec_shards.len(), 1);
+        assert_eq!(shards.len(), 1);
+    }
+
+    static STALLED_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
+    static STALLED_CHECK_RELEASED: AtomicBool = AtomicBool::new(false);
+
+    fn stalled_ec_shard_check(_: &[EcShardDiskCheck]) {
+        STALLED_CHECK_STARTED.store(true, Ordering::SeqCst);
+        while !STALLED_CHECK_RELEASED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // A disk check stuck on a hung disk holds no store guard: a writer gets
+    // the store, the tick still reports, and no second check starts.
+    #[tokio::test]
+    async fn test_ec_tick_pass_runs_past_a_stalled_disk_check() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let mut store = reporting_store(dir, 0);
+        std::fs::write(format!("{}/ec_tick_stalled_check_43.ec00", dir), b"shard").unwrap();
+        std::fs::write(format!("{}/ec_tick_stalled_check_43.ecx", dir), [0u8; 16]).unwrap();
+        store.locations[0]
+            .mount_ec_shards(VolumeId(43), "ec_tick_stalled_check", &[0], "")
+            .unwrap();
+        let state = test_state_with_store(store);
+
+        while !start_ec_shard_check(&state, stalled_ec_shard_check) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while !STALLED_CHECK_STARTED.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+        {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                drop(state.store.write().unwrap());
+                let _ = wrote_tx.send(());
+            });
+        }
+        wrote_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stalled disk check kept the store guard");
+        let (heartbeat, shards) = tokio::time::timeout(
+            Duration::from_secs(10),
+            ec_tick_pass(&test_config(), &state),
+        )
+        .await
+        .expect("the EC tick waited for the stalled disk check")
+        .unwrap();
+        let still_one_check = EC_SHARD_CHECK_RUNNING.load(Ordering::SeqCst);
+        STALLED_CHECK_RELEASED.store(true, Ordering::SeqCst);
+
+        assert_eq!(heartbeat.ec_shards.len(), 1);
+        assert_eq!(shards.len(), 1);
+        assert!(
+            still_one_check,
+            "a second disk check ran beside the stalled one"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while EC_SHARD_CHECK_RUNNING.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the released check did not finish");
+    }
+
+    #[tokio::test]
+    async fn test_volume_max_adjustment_waits_for_the_store_off_the_runtime() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut store = reporting_store(temp_dir.path().to_str().unwrap(), 1);
+        // Auto-sized, so the adjustment stats the disk and the volume.
+        store.locations[0].original_max_volume_count = 0;
+        store.locations[0]
+            .max_volume_count
+            .store(0, Ordering::Relaxed);
+        store
+            .volume_size_limit
+            .store(1024 * 1024, Ordering::Relaxed);
+        let state = test_state_with_store(store);
+
+        let (release, released, writer) = hold_store_write_lock(&state);
+        let adjust = {
+            let state = state.clone();
+            tokio::spawn(async move { maybe_adjust_volume_max(&test_config(), &state).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ran_while_held = !released.load(Ordering::SeqCst);
+        drop(release);
+        writer.join().unwrap();
+        let changed = adjust.await.unwrap().unwrap();
+
+        assert!(
+            ran_while_held,
+            "the adjustment parked the runtime on the store lock"
+        );
+        assert!(changed);
+        assert!(
+            state.store.read().unwrap().locations[0]
+                .max_volume_count
+                .load(Ordering::Relaxed)
+                >= 1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_volume_options_wait_for_the_store_off_the_runtime() {
+        let state = test_state_with_store(Store::new(NeedleMapKind::InMemory));
+        state
+            .store
+            .read()
+            .unwrap()
+            .volume_size_limit
+            .store(1024, Ordering::Relaxed);
+        let hb_resp = master_pb::HeartbeatResponse {
+            volume_size_limit: 2048,
+            preallocate: true,
+            ..Default::default()
+        };
+
+        let (release, released, writer) = hold_store_write_lock(&state);
+        let apply = {
+            let state = state.clone();
+            tokio::spawn(async move { volume_options_pass(&test_config(), &state, &hb_resp).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ran_while_held = !released.load(Ordering::SeqCst);
+        drop(release);
+        writer.join().unwrap();
+        let changed = apply.await.unwrap().unwrap();
+
+        assert!(
+            ran_while_held,
+            "applying volume options parked the runtime on the store lock"
+        );
+        assert!(changed);
+        let store = state.store.read().unwrap();
+        assert!(store.get_preallocate());
+        assert_eq!(store.volume_size_limit.load(Ordering::Relaxed), 2048);
+    }
+
+    // The writer arrives between the volume snapshot and the EC read.
+    #[tokio::test]
+    async fn test_state_notification_waits_for_the_store_off_the_runtime() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let mut store = reporting_store(dir, 1);
+        store.id = "notify-off-runtime".to_string();
+        let state = test_state_with_store(store);
+        mount_test_ec_shard(&state, dir, "notify_off_runtime", 42);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        read_phase_hook::arm(
+            read_phase_hook::Point::BeforeNotifyEcRead,
+            "notify-off-runtime",
+            entered_tx,
+            resume_rx,
+        );
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (state, released) = (state.clone(), released.clone());
+            std::thread::spawn(move || {
+                entered_rx.blocking_recv().unwrap();
+                let guard = state.store.write().unwrap();
+                drop(resume_tx);
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                released.store(true, Ordering::SeqCst);
+                drop(guard);
+            })
+        };
+        let pass = {
+            let state = state.clone();
+            tokio::spawn(async move { notify_pass(&test_config(), &state).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), held_rx)
+            .await
+            .expect("the notify pass never reached its EC read")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ran_while_held = !released.load(Ordering::SeqCst);
+        drop(release_tx);
+        writer.join().unwrap();
+        let (volumes, shards) = pass.await.unwrap().unwrap();
+
+        assert!(
+            ran_while_held,
+            "the notify pass parked the runtime on the store lock"
+        );
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(shards.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_deregister_heartbeat_waits_for_the_store_off_the_runtime() {
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store.id = "deregister-off-runtime".to_string();
+        let state = test_state_with_store(store);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        let (release, released, writer) = hold_store_write_lock(&state);
+        let deregister = {
+            let state = state.clone();
+            tokio::spawn(
+                async move { send_deregister_heartbeat(&test_config(), &state, &tx).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ran_while_held = !released.load(Ordering::SeqCst);
+        drop(release);
+        writer.join().unwrap();
+        deregister.await.unwrap();
+        let heartbeat = rx.recv().await.unwrap();
+
+        assert!(
+            ran_while_held,
+            "the deregistration heartbeat parked the runtime on the store lock"
+        );
+        assert_eq!(heartbeat.id, "deregister-off-runtime");
+        assert!(heartbeat.has_no_volumes && heartbeat.has_no_ec_shards);
+    }
+
+    // What the read pass decided on can go stale before the write lock is
+    // taken: each action must re-check its target, not act on whatever now
+    // holds the id.
+    #[test]
+    fn test_volume_actions_skip_volumes_changed_since_the_read_pass() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(1, Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for id in [61, 62, 63] {
+            store
+                .add_volume(
+                    VolumeId(id),
+                    DiskType::HardDrive,
+                    &VolumeSpec {
+                        collection: "stale_action_case",
+                        ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let (_, volume) = store.find_volume(VolumeId(id)).unwrap();
+            volume.set_last_io_error_for_test(None);
+            volume.set_last_modified_ts_for_test(now.saturating_sub(60 * 60));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(volume.dat_path())
+                .unwrap()
+                .set_len((crate::storage::super_block::SUPER_BLOCK_SIZE + 1) as u64)
+                .unwrap();
+        }
+        store
+            .add_volume(
+                VolumeId(64),
+                DiskType::HardDrive,
+                &VolumeSpec {
+                    collection: "stale_action_case",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_, volume) = store.find_volume(VolumeId(64)).unwrap();
+        volume.set_last_io_error_for_test(Some("input/output error"));
+
+        let (heartbeat, _, actions) =
+            build_heartbeat_with_ec_status(&test_config(), &store, Vec::new(), true, true);
+        assert!(heartbeat.volumes.is_empty());
+        assert_eq!(actions.delete_expired.len(), 3);
+        assert_eq!(actions.quarantine, vec![(0, VolumeId(64))]);
+
+        // Between the phases: 61 is deleted by someone else, 62 and 64 are
+        // replaced by fresh copies under the same ids; 63 is left alone.
+        store
+            .delete_volume(VolumeId(61), false, false, false)
+            .unwrap();
+        for id in [62, 64] {
+            store
+                .delete_volume(VolumeId(id), false, false, false)
+                .unwrap();
+            store
+                .add_volume(
+                    VolumeId(id),
+                    DiskType::HardDrive,
+                    &VolumeSpec {
+                        collection: "stale_action_case",
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        apply_volume_actions_to(&mut store, actions);
+
+        assert!(!store.has_volume(VolumeId(61)));
+        assert!(store.has_volume(VolumeId(62)), "a fresh copy was deleted");
+        assert!(
+            !store.has_volume(VolumeId(63)),
+            "the expired volume survived"
+        );
+        let (_, fresh) = store.find_volume(VolumeId(64)).unwrap();
+        assert!(
+            !fresh.is_no_write_or_delete(),
+            "a fresh copy was quarantined"
+        );
+    }
+
+    // The recheck runs under the store write lock inside the heartbeat, so a
+    // TTL volume that comes due mid-commit must not wait out the reload.
+    #[test]
+    fn test_expiry_recheck_does_not_wait_for_a_commit() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::Mutex;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1366);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(1, Ordering::Relaxed);
+        store
+            .add_volume(
+                vid,
+                DiskType::HardDrive,
+                &VolumeSpec {
+                    ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        store.compact_volume(vid, 0, 0, |_| true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        vol.set_last_modified_ts_for_test(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(30 * 60),
+        );
+
+        let (entered, in_window) = channel();
+        let (release, released) = channel::<()>();
+        let (entered, released) = (Mutex::new(entered), Mutex::new(released));
+        let _hook = crate::storage::volume::commit_swap_hook::register(vid, move || {
+            entered.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+        });
+        let committing = vol.clone();
+        let commit = std::thread::spawn(move || {
+            let claim = committing.claim_compaction()?;
+            let _sync_guard = committing.data_file_sync_lock().lock().unwrap();
+            let _lease = committing.instance().write_lock();
+            committing.commit_compact_held(&claim)
+        });
+        in_window
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the commit never reached its swap window");
+        let reload = vol.io_write_for_test();
+
+        let (applied, done) = channel();
+        let recheck = std::thread::spawn(move || {
+            apply_volume_actions_to(
+                &mut store,
+                VolumeActions {
+                    delete_expired: vec![(0, vid)],
+                    ..Default::default()
+                },
+            );
+            let _ = applied.send(());
+            store
+        });
+        let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
+        drop(reload);
+        release.send(()).unwrap();
+        commit.join().unwrap().unwrap();
+        let store = recheck.join().unwrap();
+        assert!(!waited, "the expiry recheck waited for the commit");
+        assert!(store.has_volume(vid), "the volume was deleted mid-commit");
+    }
+
+    // The vacuum-commit RPC takes the sync lock and then waits out leased
+    // readers before it marks the volume compacting; an expiry deletion in
+    // that window must not wait for it under the store write lock.
+    #[test]
+    fn test_expiry_deletion_does_not_wait_for_a_commit_waiting_on_readers() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1367);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(1, Ordering::Relaxed);
+        store
+            .add_volume(
+                vid,
+                DiskType::HardDrive,
+                &VolumeSpec {
+                    ttl: Some(crate::storage::needle::ttl::TTL::read("20m").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        store.compact_volume(vid, 0, 0, |_| true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        vol.set_last_modified_ts_for_test(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(30 * 60),
+        );
+
+        let reader = vol.instance().read_lock();
+        let committing = vol.clone();
+        let commit = std::thread::spawn(move || {
+            let claim = committing.claim_compaction()?;
+            let _sync_guard = committing.data_file_sync_lock().lock().unwrap();
+            let _lease = committing.instance().write_lock();
+            committing.commit_compact_held(&claim)
+        });
+        while vol.data_file_sync_lock().try_lock().is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let (applied, done) = channel();
+        let recheck = std::thread::spawn(move || {
+            apply_volume_actions_to(
+                &mut store,
+                VolumeActions {
+                    delete_expired: vec![(0, vid)],
+                    ..Default::default()
+                },
+            );
+            let _ = applied.send(());
+            store
+        });
+        let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
+        drop(reader);
+        commit.join().unwrap().unwrap();
+        let store = recheck.join().unwrap();
+        assert!(!waited, "the expiry deletion waited for the commit");
+        assert!(store.has_volume(vid), "the volume was deleted mid-commit");
+    }
+
+    // The commit-start status keeps the volume reported while a commit runs,
+    // so the missing-.dat check must not drop it in the gap of a Windows swap.
+    #[test]
+    fn test_compacting_volume_is_not_taken_for_phantom() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1368);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(1),
+            data_size: 4,
+            data: b"live".to_vec(),
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, true).unwrap();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        let dat = vol.file_name(".dat");
+        let swapping = format!("{dat}.swapping");
+        std::fs::rename(&dat, &swapping).unwrap();
+
+        let claim = vol.claim_compaction().unwrap();
+        let during = build_heartbeat(&test_config(), &mut store);
+        drop(claim);
+        let after = build_heartbeat(&test_config(), &mut store);
+        std::fs::rename(&swapping, &dat).unwrap();
+        assert_eq!(
+            during.volumes.len(),
+            1,
+            "a compacting volume was dropped from the report"
+        );
+        assert!(
+            after.volumes.is_empty(),
+            "a volume whose .dat is missing was reported"
+        );
+    }
+
+    // A shard mounted after the EC phase is held when the volume list is
+    // taken; reporting "no EC shards" alongside it would clear it on the master.
+    #[tokio::test]
+    async fn test_ec_shard_mounted_after_the_ec_phase_is_not_reported_absent() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let mut store = reporting_store(dir, 1);
+        store.id = "heartbeat-ec-mount-between-passes".to_string();
+        let state = test_state_with_store(store);
+        std::fs::write(format!("{}/ec_mount_race_73.ec00", dir), b"shard").unwrap();
+        std::fs::write(format!("{}/ec_mount_race_73.ecx", dir), [0u8; 16]).unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        read_phase_hook::arm(
+            read_phase_hook::Point::BeforeVolumePass,
+            "heartbeat-ec-mount-between-passes",
+            entered_tx,
+            release_rx,
+        );
+        let collection = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                off_runtime(&test_config(), &state, collect_heartbeat_with_snapshot).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the pass never finished its EC phase")
+            .unwrap();
+
+        state.store.write().unwrap().locations[0]
+            .mount_ec_shards(VolumeId(73), "ec_mount_race", &[0], "")
+            .unwrap();
+        drop(release_tx);
+        let (heartbeat, _) = collection.await.unwrap().unwrap();
+
+        assert!(
+            !heartbeat.has_no_ec_shards,
+            "a mounted EC shard was reported absent"
+        );
+    }
+
+    fn mount_test_ec_shard(state: &VolumeServerState, dir: &str, collection: &str, id: u32) {
+        std::fs::write(format!("{}/{}_{}.ec00", dir, collection, id), b"shard").unwrap();
+        std::fs::write(format!("{}/{}_{}.ecx", dir, collection, id), [0u8; 16]).unwrap();
+        state.store.write().unwrap().locations[0]
+            .mount_ec_shards(VolumeId(id), collection, &[0], "")
+            .unwrap();
+    }
+
+    /// One pass of the loop's volume tick, then of its notify branch: the
+    /// EC delta the notify branch would send.
+    fn ec_delta_after_volume_tick(
+        state: &Arc<VolumeServerState>,
+        last_ec_shards: &mut HashMap<EcShardDeltaKey, master_pb::VolumeEcShardInformationMessage>,
+    ) -> (
+        master_pb::Heartbeat,
+        Vec<master_pb::VolumeEcShardInformationMessage>,
+        Vec<master_pb::VolumeEcShardInformationMessage>,
+    ) {
+        let (heartbeat, _) = collect_heartbeat_with_snapshot(&test_config(), state);
+        forget_reported_ec_deletions(last_ec_shards, &heartbeat);
+        let current = collect_ec_shard_delta_messages(&state.store.read().unwrap());
+        let (new_ec_shards, deleted_ec_shards) =
+            diff_ec_shard_delta_messages(last_ec_shards, &current);
+        (heartbeat, new_ec_shards, deleted_ec_shards)
+    }
+
+    // A volume heartbeat carries no shard list, so a mount or unmount it
+    // collects past must still go out as the notify branch's delta.
+    #[test]
+    fn test_ec_shard_change_before_a_volume_heartbeat_still_goes_out_as_a_delta() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let state = test_state_with_store(reporting_store(dir, 1));
+        mount_test_ec_shard(&state, dir, "ec_delta_kept", 91);
+        mount_test_ec_shard(&state, dir, "ec_delta_unmounted", 92);
+        let mut last_ec_shards = collect_ec_shard_delta_messages(&state.store.read().unwrap());
+
+        mount_test_ec_shard(&state, dir, "ec_delta_mounted", 93);
+        state
+            .store
+            .write()
+            .unwrap()
+            .unmount_ec_shards(VolumeId(92), &[0]);
+        let (heartbeat, new_ec_shards, deleted_ec_shards) =
+            ec_delta_after_volume_tick(&state, &mut last_ec_shards);
+
+        assert!(heartbeat.ec_shards.is_empty() && !heartbeat.has_no_ec_shards);
+        assert_eq!(
+            new_ec_shards.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![93],
+            "a mount collected past by the volume heartbeat was never sent"
+        );
+        assert_eq!(
+            deleted_ec_shards.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![92],
+            "an unmount collected past by the volume heartbeat was never sent"
+        );
+    }
+
+    // The volume heartbeat already told the master about the expired EC
+    // volume it destroyed; the next delta must not repeat it.
+    #[test]
+    fn test_ec_volume_expired_by_a_volume_heartbeat_is_not_deleted_again() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let state = test_state_with_store(reporting_store(dir, 0));
+        mount_test_ec_shard(&state, dir, "ec_delta_kept", 94);
+        mount_test_ec_shard(&state, dir, "ec_delta_expired", 95);
+        let mut last_ec_shards = collect_ec_shard_delta_messages(&state.store.read().unwrap());
+        state
+            .store
+            .write()
+            .unwrap()
+            .find_ec_volume_mut(VolumeId(95))
+            .unwrap()
+            .expire_at_sec = 1;
+
+        let (heartbeat, new_ec_shards, deleted_ec_shards) =
+            ec_delta_after_volume_tick(&state, &mut last_ec_shards);
+
+        assert_eq!(heartbeat.deleted_ec_shards.len(), 1);
+        assert_eq!(heartbeat.deleted_ec_shards[0].id, 95);
+        assert!(new_ec_shards.is_empty());
+        assert!(
+            deleted_ec_shards.is_empty(),
+            "an expired EC volume was reported deleted twice"
+        );
+        assert_eq!(last_ec_shards.len(), 1);
+    }
+
+    // The volume heartbeat that quarantines an EC volume tells the master its
+    // shards are gone, once; neither the next delta nor the next heartbeat
+    // repeats it.
+    #[test]
+    fn test_ec_volume_quarantined_by_a_volume_heartbeat_is_reported_deleted_once() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let state = test_state_with_store(reporting_store(dir, 0));
+        mount_test_ec_shard(&state, dir, "ec_delta_kept", 96);
+        mount_test_ec_shard(&state, dir, "ec_delta_quarantined", 97);
+        let mut last_ec_shards = collect_ec_shard_delta_messages(&state.store.read().unwrap());
+        {
+            let store = state.store.read().unwrap();
+            let ec_vol = store.find_ec_volume(VolumeId(97)).unwrap();
+            let eio = crate::storage::volume::media_error_for_test();
+            for _ in 0..crate::storage::io_error::IO_ERROR_TOLERANCE {
+                ec_vol.check_read_write_error(Some(&eio));
+            }
+        }
+
+        let (heartbeat, new_ec_shards, deleted_ec_shards) =
+            ec_delta_after_volume_tick(&state, &mut last_ec_shards);
+        assert_eq!(
+            heartbeat
+                .deleted_ec_shards
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![97]
+        );
+        assert!(new_ec_shards.is_empty());
+        assert!(
+            deleted_ec_shards.is_empty(),
+            "a quarantined EC volume was reported deleted twice"
+        );
+
+        let (heartbeat, _, _) = ec_delta_after_volume_tick(&state, &mut last_ec_shards);
+        assert!(heartbeat.deleted_ec_shards.is_empty());
+    }
+
+    #[test]
+    fn test_expired_ec_volume_gone_before_removal_is_not_reported_deleted() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        for id in [71, 72] {
+            std::fs::write(format!("{}/stale_ec_case_{}.ec00", dir, id), b"expired").unwrap();
+            std::fs::write(format!("{}/stale_ec_case_{}.ecx", dir, id), [0u8; 16]).unwrap();
+            store.locations[0]
+                .mount_ec_shards(VolumeId(id), "stale_ec_case", &[0], "")
+                .unwrap();
+            store
+                .find_ec_volume_mut(VolumeId(id))
+                .unwrap()
+                .expire_at_sec = 1;
+        }
+
+        let (ec_shards, mut expired, _) = store.find_expired_ec_volumes();
+        expired.sort();
+        assert!(ec_shards.is_empty());
+        assert_eq!(expired, vec![(0, VolumeId(71)), (0, VolumeId(72))]);
+
+        // Between the phases: 71 is destroyed by someone else, 72 is remounted
+        // without an expiry.
+        store.remove_ec_volume(VolumeId(71)).unwrap().destroy();
+        store.remove_ec_volume(VolumeId(72)).unwrap();
+        store.locations[0]
+            .mount_ec_shards(VolumeId(72), "stale_ec_case", &[0], "")
+            .unwrap();
+        let (deleted, still_held) = store.remove_expired_ec_volumes(expired);
+
+        assert!(deleted.is_empty());
+        assert_eq!(still_held.len(), 1);
+        assert_eq!(still_held[0].id, 72);
+        assert!(store.has_ec_volume(VolumeId(72)));
     }
 
     #[test]
@@ -1959,22 +3560,24 @@ mod tests {
         store
             .add_volume(
                 VolumeId(71),
-                "remote_volume_case",
-                None,
-                None,
-                0,
                 DiskType::HardDrive,
-                Version::current(),
+                &VolumeSpec {
+                    collection: "remote_volume_case",
+                    ..Default::default()
+                },
             )
             .unwrap();
-        let (_, volume) = store.find_volume_mut(VolumeId(71)).unwrap();
-        volume.volume_info.files.push(crate::storage::volume::PbRemoteFile {
-            backend_type: "s3".to_string(),
-            backend_id: "archive".to_string(),
-            key: "volumes/71.dat".to_string(),
-            ..Default::default()
-        });
-        volume.refresh_remote_write_mode().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(71)).unwrap();
+        volume
+            .update_remote_files(|files| {
+                files.push(crate::storage::volume::PbRemoteFile {
+                    backend_type: "s3".to_string(),
+                    backend_id: "archive".to_string(),
+                    key: "volumes/71.dat".to_string(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
 
         let heartbeat = build_heartbeat(&test_config(), &mut store);
 
@@ -1983,65 +3586,56 @@ mod tests {
         assert_eq!(heartbeat.volumes[0].remote_storage_key, "volumes/71.dat");
     }
 
+    // Not hermetic, and cannot be made so cheaply: `register_s3_backend` skips
+    // a name that is already registered, so had another test put `s3` or
+    // `s3.default` in the process-wide registry first, this would pass without
+    // proving that this call registered anything. Removing them afterwards is
+    // no better — unlike the tier tests' unique ids, the bare `s3` alias is the
+    // production one. Nothing else in the tree registers those two names.
     #[test]
     fn test_apply_storage_backends_registers_s3_default_aliases() {
-        let state = test_state_with_store(Store::new(NeedleMapKind::InMemory));
         // Do not call clear() on the global registry — other tests may be
         // running concurrently.  Just register our entries and verify them.
 
-        apply_storage_backends(
-            &state,
-            &[master_pb::StorageBackend {
-                r#type: "s3".to_string(),
-                id: "default".to_string(),
-                properties: std::collections::HashMap::from([
-                    ("aws_access_key_id".to_string(), "access".to_string()),
-                    ("aws_secret_access_key".to_string(), "secret".to_string()),
-                    ("bucket".to_string(), "bucket-a".to_string()),
-                    ("region".to_string(), "us-west-2".to_string()),
-                    ("endpoint".to_string(), "http://127.0.0.1:8333".to_string()),
-                    ("storage_class".to_string(), "STANDARD".to_string()),
-                    ("force_path_style".to_string(), "false".to_string()),
-                ]),
-            }],
-        );
+        apply_storage_backends(&[master_pb::StorageBackend {
+            r#type: "s3".to_string(),
+            id: "default".to_string(),
+            properties: std::collections::HashMap::from([
+                ("aws_access_key_id".to_string(), "access".to_string()),
+                ("aws_secret_access_key".to_string(), "secret".to_string()),
+                ("bucket".to_string(), "bucket-a".to_string()),
+                ("region".to_string(), "us-west-2".to_string()),
+                ("endpoint".to_string(), "http://127.0.0.1:8333".to_string()),
+                ("storage_class".to_string(), "STANDARD".to_string()),
+                ("force_path_style".to_string(), "false".to_string()),
+            ]),
+        }]);
 
-        let registry = state.s3_tier_registry.read().unwrap();
-        assert!(registry.get("s3.default").is_some());
-        assert!(registry.get("s3").is_some());
-        let global_registry = crate::remote_storage::s3_tier::global_s3_tier_registry()
+        let registry = crate::remote_storage::s3_tier::global_s3_tier_registry()
             .read()
             .unwrap();
-        assert!(global_registry.get("s3.default").is_some());
-        assert!(global_registry.get("s3").is_some());
+        assert!(registry.get("s3.default").is_some());
+        assert!(registry.get("s3").is_some());
     }
 
     #[test]
     fn test_apply_storage_backends_ignores_unsupported_types() {
-        let state = test_state_with_store(Store::new(NeedleMapKind::InMemory));
         // Do not call clear() on the global registry — other tests may be
         // running concurrently.
 
-        apply_storage_backends(
-            &state,
-            &[master_pb::StorageBackend {
-                r#type: "rclone".to_string(),
-                id: "default".to_string(),
-                properties: std::collections::HashMap::new(),
-            }],
-        );
+        apply_storage_backends(&[master_pb::StorageBackend {
+            r#type: "rclone".to_string(),
+            id: "default".to_string(),
+            properties: std::collections::HashMap::new(),
+        }]);
 
-        // The per-state registry is freshly created and should have no entries
-        // since "rclone" is unsupported.
-        let registry = state.s3_tier_registry.read().unwrap();
-        assert!(registry.names().is_empty());
         // Only check that the unsupported type was not added to the global
         // registry.  Other tests may have their own entries present.
-        let global_registry = crate::remote_storage::s3_tier::global_s3_tier_registry()
+        let registry = crate::remote_storage::s3_tier::global_s3_tier_registry()
             .read()
             .unwrap();
-        assert!(global_registry.get("rclone.default").is_none());
-        assert!(global_registry.get("rclone").is_none());
+        assert!(registry.get("rclone.default").is_none());
+        assert!(registry.get("rclone").is_none());
     }
 
     #[test]
@@ -2110,7 +3704,7 @@ mod tests {
 
         assert!(store.get_preallocate());
         assert_eq!(store.volume_size_limit.load(Ordering::Relaxed), 2048);
-        assert!(!changed);
+        assert!(changed);
     }
 
     #[test]
@@ -2133,12 +3727,13 @@ mod tests {
         let previous = collect_ec_shard_delta_messages(&store);
 
         std::fs::write(format!("{}/ec_delta_case_81.ec00", dir), b"delta").unwrap();
+        // An EC volume needs its .ecx to mount.
+        std::fs::write(format!("{}/ec_delta_case_81.ecx", dir), [0u8; 16]).unwrap();
         store.locations[0]
             .mount_ec_shards(VolumeId(81), "ec_delta_case", &[0], "")
             .unwrap();
         let current = collect_ec_shard_delta_messages(&store);
-        let (new_ec_shards, deleted_ec_shards) =
-            diff_ec_shard_delta_messages(&previous, &current);
+        let (new_ec_shards, deleted_ec_shards) = diff_ec_shard_delta_messages(&previous, &current);
 
         assert_eq!(new_ec_shards.len(), 1);
         assert!(deleted_ec_shards.is_empty());
@@ -2151,5 +3746,89 @@ mod tests {
         assert_eq!(deleted_after_delete.len(), 1);
         assert_eq!(deleted_after_delete[0].ec_index_bits, 1);
         assert_eq!(deleted_after_delete[0].shard_sizes, vec![0]);
+    }
+
+    #[test]
+    fn test_diff_ec_shard_delta_messages_ignores_count_changes() {
+        let key = (81, "ec_delta_case".to_string(), 0, 0);
+        let previous = HashMap::from([(
+            key.clone(),
+            master_pb::VolumeEcShardInformationMessage {
+                id: 81,
+                collection: "ec_delta_case".to_string(),
+                ec_index_bits: 1,
+                shard_sizes: vec![5],
+                file_count: 3,
+                ..Default::default()
+            },
+        )]);
+
+        let mut current = previous.clone();
+        current.get_mut(&key).unwrap().file_count = 4;
+        current.get_mut(&key).unwrap().delete_count = 1;
+        let (new_ec_shards, deleted_ec_shards) = diff_ec_shard_delta_messages(&previous, &current);
+        assert!(new_ec_shards.is_empty());
+        assert!(deleted_ec_shards.is_empty());
+
+        current.get_mut(&key).unwrap().shard_sizes = vec![6];
+        let (new_ec_shards, _) = diff_ec_shard_delta_messages(&previous, &current);
+        assert_eq!(new_ec_shards.len(), 1);
+        assert_eq!(new_ec_shards[0].delete_count, 1);
+    }
+
+    /// Both EC emission paths report the counts the Go server's
+    /// `EcVolume.FileAndDeleteCount` defines: file_count is every entry in the
+    /// active .ecx (live and tombstoned alike), delete_count the needles this
+    /// holder deleted.
+    #[test]
+    fn test_ec_shard_messages_carry_file_and_delete_counts() {
+        use crate::storage::types::{NEEDLE_MAP_ENTRY_SIZE, Offset, Size, idx_entry_to_bytes};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+
+        std::fs::write(format!("{}/ec_counts_case_91.ec00", dir), b"shard").unwrap();
+        let mut ecx = Vec::new();
+        for (key, offset) in [(1u64, 8u32), (5, 200), (10, 500)] {
+            let mut entry = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+            idx_entry_to_bytes(
+                &mut entry,
+                NeedleId(key),
+                Offset::from_actual_offset(offset as i64),
+                Size(100),
+            );
+            ecx.extend_from_slice(&entry);
+        }
+        std::fs::write(format!("{}/ec_counts_case_91.ecx", dir), &ecx).unwrap();
+        store.locations[0]
+            .mount_ec_shards(VolumeId(91), "ec_counts_case", &[0], "")
+            .unwrap();
+
+        let ec_vol = store.locations[0].find_ec_volume_mut(VolumeId(91)).unwrap();
+        ec_vol.journal_delete(NeedleId(1)).unwrap();
+
+        let delta = collect_ec_shard_delta_messages(&store);
+        let message = delta
+            .get(&(91, "ec_counts_case".to_string(), 0, 0))
+            .expect("delta message for the mounted shard");
+        assert_eq!(message.file_count, 3);
+        assert_eq!(message.delete_count, 1);
+
+        let heartbeat = collect_ec_heartbeat(&test_config(), &store);
+        assert_eq!(heartbeat.ec_shards.len(), 1);
+        assert_eq!(heartbeat.ec_shards[0].file_count, 3);
+        assert_eq!(heartbeat.ec_shards[0].delete_count, 1);
     }
 }

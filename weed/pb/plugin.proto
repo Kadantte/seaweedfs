@@ -130,6 +130,8 @@ message JobTypeDescriptor {
 
   AdminRuntimeDefaults admin_runtime_defaults = 8;
   map<string, ConfigValue> worker_default_values = 9;
+  // Worker config field containing a cooldown in seconds after the latest successful job.
+  string detection_cooldown_config_field = 10;
 }
 
 message ConfigForm {
@@ -282,6 +284,8 @@ message DetectionComplete {
   bool success = 3;
   string error_message = 4;
   int32 total_proposals = 5;
+  string skipped_reason = 6;
+  google.protobuf.Timestamp eligible_after = 7;
 }
 
 message JobProposal {
@@ -357,6 +361,8 @@ message ClusterContext {
   repeated string volume_grpc_addresses = 3;
   map<string, string> metadata = 4;
   repeated string s3_grpc_addresses = 5;
+  // Lance Namespace base URLs, one per S3 gateway that serves one.
+  repeated string lance_namespace_urls = 6;
 }
 
 message ActivityEvent {
@@ -495,6 +501,7 @@ message RequestObjectPreview {
   // can decline instead of guessing.
   string format = 2;
   int32 row_limit = 3;
+  ClusterContext cluster_context = 4;
 }
 
 // ObjectPreviewResponse carries the sample back, already rendered as text. The

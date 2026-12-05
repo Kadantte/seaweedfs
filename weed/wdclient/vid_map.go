@@ -9,9 +9,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/seaweedfs/seaweedfs/weed/pb"
-
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type HasLookupFileIdFunction interface {
@@ -21,10 +21,13 @@ type HasLookupFileIdFunction interface {
 type LookupFileIdFunctionType func(ctx context.Context, fileId string) (targetUrls []string, err error)
 
 type Location struct {
-	Url        string `json:"url,omitempty"`
-	PublicUrl  string `json:"publicUrl,omitempty"`
-	DataCenter string `json:"dataCenter,omitempty"`
-	GrpcPort   int    `json:"grpcPort,omitempty"`
+	Url               string `json:"url,omitempty"`
+	PublicUrl         string `json:"publicUrl,omitempty"`
+	DataCenter        string `json:"dataCenter,omitempty"`
+	GrpcPort          int    `json:"grpcPort,omitempty"`
+	DataInRemote      bool   `json:"dataInRemote,omitempty"`
+	ReadOnly          bool   `json:"readOnly,omitempty"`
+	ReadOnlyCanDelete bool   `json:"readOnlyCanDelete,omitempty"`
 }
 
 func (l Location) ServerAddress() pb.ServerAddress {
@@ -38,7 +41,29 @@ func (l Location) ServerAddress() pb.ServerAddress {
 type locationsEntry struct {
 	locations  []Location
 	generation uint64
+	state      entryState
+	// learnedAt orders when the locations were learned, across volumes.
+	// Setting an entry aside or reviving it keeps it.
+	learnedAt uint64
 }
+
+// entryState tells what the cache learned from what a failed read set aside.
+// An entry that is not entryLearned holds only what was known before the
+// read failed, less what pushed removals took out since, so the next thing
+// learned about the volume replaces it instead of merging with it.
+type entryState uint8
+
+const (
+	// entryLearned: reported by the master or a lookup.
+	entryLearned entryState = iota
+	// entryStale: set aside by InvalidateCache. Readers do not see it and it
+	// holds no server references. It stays in the map so that a pushed
+	// removal still edits it.
+	entryStale
+	// entryRevived: a stale entry served again because the lookup that
+	// followed its invalidation got no answer.
+	entryRevived
+)
 
 type vidMap struct {
 	sync.RWMutex
@@ -58,6 +83,8 @@ type vidMap struct {
 	// retainGenerations is how many resets an entry survives without being
 	// refreshed before reset drops it.
 	retainGenerations uint64
+	// learned counts entries learned, for locationsEntry.learnedAt.
+	learned uint64
 }
 
 func newVidMap(dataCenter string, retainGenerations int) *vidMap {
@@ -87,6 +114,10 @@ func (vc *vidMap) isSameDataCenter(loc *Location) bool {
 	return true
 }
 
+// LookupVolumeServerUrl returns the cached volume-server URLs for vid in
+// preference order: same-DC local, same-DC remote-tier, then the other data
+// centers on the same footing. Within each group the order is randomized so
+// load spreads across equivalent servers.
 func (vc *vidMap) LookupVolumeServerUrl(vid string) (serverUrls []string, err error) {
 	id, err := strconv.Atoi(vid)
 	if err != nil {
@@ -99,7 +130,15 @@ func (vc *vidMap) LookupVolumeServerUrl(vid string) (serverUrls []string, err er
 		return nil, fmt.Errorf("volume %d not found", id)
 	}
 	var sameDcServers, otherDcServers []string
+	localUrls := make(map[string]bool)
+
 	for _, loc := range locations {
+		glog.V(4).Infof("lookup %s => %s, data in remote storage tier: %v", vid, loc.Url, loc.DataInRemote)
+
+		if !loc.DataInRemote {
+			localUrls[loc.Url] = true
+		}
+
 		if vc.isSameDataCenter(&loc) {
 			sameDcServers = append(sameDcServers, loc.Url)
 		} else {
@@ -112,11 +151,20 @@ func (vc *vidMap) LookupVolumeServerUrl(vid string) (serverUrls []string, err er
 	rand.Shuffle(len(otherDcServers), func(i, j int) {
 		otherDcServers[i], otherDcServers[j] = otherDcServers[j], otherDcServers[i]
 	})
-	// Prefer same data center
+	// Local replicas go first inside each data center, but never ahead of the
+	// data-center preference itself: a remote tier is often in the same region
+	// as the local replicas, so crossing a DC boundary to avoid it can cost
+	// more than the remote read it saves.
+	if len(localUrls) > 0 {
+		sameDcServers = util.ReorderToFront(localUrls, sameDcServers)
+		otherDcServers = util.ReorderToFront(localUrls, otherDcServers)
+	}
 	serverUrls = append(sameDcServers, otherDcServers...)
 	return
 }
 
+// LookupFileId resolves a "<vid>,<cookie>" file id to a list of HTTP read
+// URLs using the same DC-then-local ordering as LookupVolumeServerUrl.
 func (vc *vidMap) LookupFileId(ctx context.Context, fileId string) (fullUrls []string, err error) {
 	parts := strings.Split(fileId, ",")
 	if len(parts) != 2 {
@@ -132,6 +180,9 @@ func (vc *vidMap) LookupFileId(ctx context.Context, fileId string) (fullUrls []s
 	return
 }
 
+// GetVidLocations returns the cached Location entries for vid as a string,
+// for callers that need richer per-server fields than raw URLs (e.g.
+// DataInRemote, PublicUrl).
 func (vc *vidMap) GetVidLocations(vid string) (locations []Location, err error) {
 	id, err := strconv.Atoi(vid)
 	if err != nil {
@@ -145,6 +196,11 @@ func (vc *vidMap) GetVidLocations(vid string) (locations []Location, err error) 
 	return nil, fmt.Errorf("volume id %s not found", vid)
 }
 
+// GetLocations returns the cached Location entries for vid as a uint32.
+// When both regular and EC entries are present, whichever was learned last
+// wins so a volume that switched between regular and EC encoding stops
+// answering from the stale copy. Returns found=false when nothing remains,
+// including when only an older-generation entry would otherwise apply.
 func (vc *vidMap) GetLocations(vid uint32) (locations []Location, found bool) {
 	vc.RLock()
 	defer vc.RUnlock()
@@ -174,11 +230,67 @@ func (vc *vidMap) GetLocations(vid uint32) (locations []Location, found bool) {
 	return nil, false
 }
 
-// lookupEntry returns vid's entry when it still holds locations. Callers must
-// hold the lock.
+// hasLocation reports whether url serves vid, as a regular copy or ec shards,
+// in an entry learned since the last reset.
+func (vc *vidMap) hasLocation(vid uint32, url string) bool {
+	vc.RLock()
+	defer vc.RUnlock()
+	for _, vid2Locations := range []map[uint32]*locationsEntry{vc.vid2Locations, vc.ecVid2Locations} {
+		entry, found := vid2Locations[vid]
+		if !found || entry.state == entryStale || entry.generation != vc.generation {
+			continue
+		}
+		for _, loc := range entry.locations {
+			if loc.Url == url {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// currentLocations returns what vid was learned at since the last reset,
+// leaving out anything only an earlier generation reported. When both a
+// regular and an ec entry are current, the regular copies serve, as in
+// GetLocations.
+func (vc *vidMap) currentLocations(vid uint32) ([]Location, bool) {
+	vc.RLock()
+	defer vc.RUnlock()
+	for _, vid2Locations := range []map[uint32]*locationsEntry{vc.vid2Locations, vc.ecVid2Locations} {
+		if entry, found := lookupEntry(vid2Locations, vid); found && entry.generation == vc.generation {
+			return entry.locations, true
+		}
+	}
+	return nil, false
+}
+
+// setLocations makes locations vid's regular entry in the current
+// generation, in place of whatever the entry held.
+func (vc *vidMap) setLocations(vid uint32, locations []Location) {
+	vc.Lock()
+	defer vc.Unlock()
+	vc.dropSetAsideEntry(vc.ecVid2Locations, vid, vc.learned)
+	if entry, found := vc.vid2Locations[vid]; found {
+		vc.releaseEntry(entry)
+	}
+	if len(locations) == 0 {
+		delete(vc.vid2Locations, vid)
+		return
+	}
+	stored := make([]Location, len(locations))
+	copy(stored, locations)
+	vc.learned++
+	vc.vid2Locations[vid] = &locationsEntry{locations: stored, generation: vc.generation, learnedAt: vc.learned}
+	for _, loc := range stored {
+		vc.incrementServerRef(locationServerKey(loc))
+	}
+}
+
+// lookupEntry returns vid's entry when it still holds locations and is not
+// stale. Callers must hold the lock.
 func lookupEntry(vid2Locations map[uint32]*locationsEntry, vid uint32) (*locationsEntry, bool) {
 	entry, found := vid2Locations[vid]
-	if !found || len(entry.locations) == 0 {
+	if !found || entry.state == entryStale || len(entry.locations) == 0 {
 		return nil, false
 	}
 	return entry, true
@@ -216,6 +328,7 @@ func (vc *vidMap) addLocation(vid uint32, location Location) {
 
 	glog.V(4).Infof("+ volume id %d: %+v", vid, location)
 
+	vc.dropSetAsideEntry(vc.ecVid2Locations, vid, vc.learned)
 	vc.addLocationToMap(vc.vid2Locations, vid, location)
 }
 
@@ -225,29 +338,52 @@ func (vc *vidMap) addEcLocation(vid uint32, location Location) {
 
 	glog.V(4).Infof("+ ec volume id %d: %+v", vid, location)
 
+	vc.dropSetAsideEntry(vc.vid2Locations, vid, vc.learned)
 	vc.addLocationToMap(vc.ecVid2Locations, vid, location)
 }
 
 // addLocationToMap records location for vid. The first write of a generation
 // replaces what an earlier one held instead of merging with it: after a reset
 // the new master is the authority, so a volume that moved must not keep
-// answering with the server it moved off. Callers must hold the write lock.
+// answering with the server it moved off. A stale or revived entry is replaced
+// the same way: the volume is being learned again, and what a failed read set
+// aside is older. Callers must hold the write lock.
+//
+// If the URL is already present and the remote/local classification matches,
+// the entry is left untouched (same replica, same view). When the
+// classification flips -- e.g. a volume tiered to remote storage, or a
+// remote-backed replica restored locally -- the entry is rebuilt so
+// subsequent lookups pick up the new DataInRemote. The server reference key
+// only depends on the URL/grpc port, so it stays stable across the flip and
+// the refcount does not need to move.
 func (vc *vidMap) addLocationToMap(vid2Locations map[uint32]*locationsEntry, vid uint32, location Location) {
 	entry, found := vid2Locations[vid]
-	if !found || entry.generation != vc.generation {
+	if !found || entry.state != entryLearned || entry.generation != vc.generation {
 		if found {
 			vc.releaseEntry(entry)
 		}
+		vc.learned++
 		vid2Locations[vid] = &locationsEntry{
 			locations:  []Location{location},
 			generation: vc.generation,
+			learnedAt:  vc.learned,
 		}
 		vc.incrementServerRef(locationServerKey(location))
 		return
 	}
 
-	for _, loc := range entry.locations {
+	for i, loc := range entry.locations {
 		if loc.Url == location.Url {
+			if loc.DataInRemote == location.DataInRemote && loc.ReadOnly == location.ReadOnly && loc.ReadOnlyCanDelete == location.ReadOnlyCanDelete {
+				return
+			}
+			// A reader holds the slice GetLocations handed it after the lock
+			// was dropped, so the replacement is copied rather than written
+			// into the array underneath it.
+			updated := make([]Location, len(entry.locations))
+			copy(updated, entry.locations)
+			updated[i] = location
+			entry.locations = updated
 			return
 		}
 	}
@@ -255,7 +391,8 @@ func (vc *vidMap) addLocationToMap(vid2Locations map[uint32]*locationsEntry, vid
 	locations := make([]Location, 0, len(entry.locations)+1)
 	locations = append(locations, entry.locations...)
 	locations = append(locations, location)
-	vid2Locations[vid] = &locationsEntry{locations: locations, generation: entry.generation}
+	vc.learned++
+	vid2Locations[vid] = &locationsEntry{locations: locations, generation: entry.generation, learnedAt: vc.learned}
 	vc.incrementServerRef(locationServerKey(location))
 }
 
@@ -280,7 +417,9 @@ func (vc *vidMap) deleteEcLocation(vid uint32, location Location) {
 // deleteLocationFromMap drops one location from vid's entry, and the entry
 // itself once its last location is gone. The generation is untouched: a delete
 // only speaks about the location it names, it does not make the rest of the
-// entry any fresher. Callers must hold the write lock.
+// entry any fresher, and it keeps the entry's state. A stale entry is edited
+// like any other, so a location removed while it was set aside does not come
+// back with it. Callers must hold the write lock.
 func (vc *vidMap) deleteLocationFromMap(vid2Locations map[uint32]*locationsEntry, vid uint32, location Location) {
 	entry, found := vid2Locations[vid]
 	if !found {
@@ -291,7 +430,9 @@ func (vc *vidMap) deleteLocationFromMap(vid2Locations map[uint32]*locationsEntry
 		if loc.Url != location.Url {
 			continue
 		}
-		vc.decrementServerRef(locationServerKey(loc))
+		if entry.state != entryStale {
+			vc.decrementServerRef(locationServerKey(loc))
+		}
 		if len(entry.locations) == 1 {
 			delete(vid2Locations, vid)
 			return
@@ -299,7 +440,7 @@ func (vc *vidMap) deleteLocationFromMap(vid2Locations map[uint32]*locationsEntry
 		remaining := make([]Location, 0, len(entry.locations)-1)
 		remaining = append(remaining, entry.locations[:i]...)
 		remaining = append(remaining, entry.locations[i+1:]...)
-		vid2Locations[vid] = &locationsEntry{locations: remaining, generation: entry.generation}
+		vid2Locations[vid] = &locationsEntry{locations: remaining, generation: entry.generation, state: entry.state, learnedAt: entry.learnedAt}
 		return
 	}
 }
@@ -316,6 +457,103 @@ func (vc *vidMap) deleteVid(vid uint32) {
 		vc.releaseEntry(entry)
 		delete(vc.ecVid2Locations, vid)
 	}
+}
+
+// markStale sets vid's entries aside: lookups miss until the volume is learned
+// again, as if the entries were deleted, and their server references are
+// released. The entries stay in the map so that reviveStale can bring back
+// whatever pushed removals left of them.
+func (vc *vidMap) markStale(vid uint32) {
+	vc.Lock()
+	defer vc.Unlock()
+
+	for _, vid2Locations := range []map[uint32]*locationsEntry{vc.vid2Locations, vc.ecVid2Locations} {
+		entry, found := vid2Locations[vid]
+		if !found || entry.state == entryStale {
+			continue
+		}
+		vc.releaseEntry(entry)
+		vid2Locations[vid] = &locationsEntry{locations: entry.locations, generation: entry.generation, state: entryStale, learnedAt: entry.learnedAt}
+	}
+}
+
+// reviveStale makes vid's stale entries readable again, with the generation
+// they were learned in, and reports whether there were any.
+func (vc *vidMap) reviveStale(vid uint32) (revived bool) {
+	vc.Lock()
+	defer vc.Unlock()
+
+	for _, vid2Locations := range []map[uint32]*locationsEntry{vc.vid2Locations, vc.ecVid2Locations} {
+		entry, found := vid2Locations[vid]
+		if !found || entry.state != entryStale {
+			continue
+		}
+		vid2Locations[vid] = &locationsEntry{locations: entry.locations, generation: entry.generation, state: entryRevived, learnedAt: entry.learnedAt}
+		for _, loc := range entry.locations {
+			vc.incrementServerRef(locationServerKey(loc))
+		}
+		revived = true
+	}
+	return revived
+}
+
+// learnedSoFar marks the entries learned until now, for dropSetAside.
+func (vc *vidMap) learnedSoFar() uint64 {
+	vc.RLock()
+	defer vc.RUnlock()
+	return vc.learned
+}
+
+// dropSetAside deletes vid's stale and revived entries, for an answer about
+// vid that is newer than they are: one asked for after the entries were
+// learned, as marked by learnedSoFar. An entry learned since is left alone.
+func (vc *vidMap) dropSetAside(vid uint32, asked uint64) {
+	vc.Lock()
+	defer vc.Unlock()
+
+	vc.dropSetAsideEntry(vc.vid2Locations, vid, asked)
+	vc.dropSetAsideEntry(vc.ecVid2Locations, vid, asked)
+}
+
+// dropSetAsideEntry deletes vid's entry unless it was learned, or set aside
+// from locations learned after asked. Callers must hold the write lock.
+func (vc *vidMap) dropSetAsideEntry(vid2Locations map[uint32]*locationsEntry, vid uint32, asked uint64) {
+	if entry, found := vid2Locations[vid]; found && entry.state != entryLearned && entry.learnedAt <= asked {
+		vc.releaseEntry(entry)
+		delete(vid2Locations, vid)
+	}
+}
+
+// addAnswer caches the locations a lookup answer reported for vid, as
+// addLocation does, unless a failed read has set aside locations of vid that
+// were learned after the lookup was asked, as marked by learnedSoFar. Those
+// are newer than the answer, and adding it would replace them. It reports
+// whether it cached the answer.
+func (vc *vidMap) addAnswer(vid uint32, locations []Location, asked uint64) bool {
+	vc.Lock()
+	defer vc.Unlock()
+
+	for _, vid2Locations := range []map[uint32]*locationsEntry{vc.vid2Locations, vc.ecVid2Locations} {
+		if entry, found := vid2Locations[vid]; found && entry.state != entryLearned && entry.learnedAt > asked {
+			return false
+		}
+	}
+	for _, location := range locations {
+		glog.V(4).Infof("+ volume id %d: %+v", vid, location)
+		vc.dropSetAsideEntry(vc.ecVid2Locations, vid, vc.learned)
+		vc.addLocationToMap(vc.vid2Locations, vid, location)
+	}
+	return true
+}
+
+// clear drops every location, keeping no history to fall back to.
+func (vc *vidMap) clear() {
+	vc.Lock()
+	defer vc.Unlock()
+
+	vc.vid2Locations = make(map[uint32]*locationsEntry)
+	vc.ecVid2Locations = make(map[uint32]*locationsEntry)
+	vc.serverRefCount = make(map[string]int)
 }
 
 // reset starts a new generation, as when the master changes and everything it
@@ -346,9 +584,12 @@ func (vc *vidMap) expire(vid2Locations map[uint32]*locationsEntry, oldest uint64
 	}
 }
 
-// releaseEntry drops the server references an entry holds. Callers must hold
-// the write lock.
+// releaseEntry drops the server references an entry holds; a stale entry
+// holds none. Callers must hold the write lock.
 func (vc *vidMap) releaseEntry(entry *locationsEntry) {
+	if entry.state == entryStale {
+		return
+	}
 	for _, loc := range entry.locations {
 		vc.decrementServerRef(locationServerKey(loc))
 	}

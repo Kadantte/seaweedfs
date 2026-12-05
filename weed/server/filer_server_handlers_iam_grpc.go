@@ -3,37 +3,39 @@ package weed_server
 import (
 	"context"
 	"encoding/json"
-	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
 // IamGrpcServer implements the IAM gRPC service on the filer.
-// Auth is opt-in: when jwt.filer_signing.key is set in security.toml the
-// service requires a Bearer token in the "authorization" metadata signed with
-// that key; when it is empty every RPC is accepted unauthenticated, matching
-// the rest of SeaweedFS's gRPC surface. Operators who expose the filer gRPC
-// port beyond a trusted network should configure the key.
+// When jwt.filer_signing.key is set, every RPC requires a Bearer token signed
+// with it; otherwise RPCs run unauthenticated, except the OIDC provider and
+// role RPCs, which are refused. The key gates only this service: the filer RPCs
+// on the same port can still read and write the IAM store under /etc/iam.
+// Protect a filer gRPC port reachable by untrusted clients with [grpc.filer] mTLS.
 type IamGrpcServer struct {
 	iam_pb.UnimplementedSeaweedIdentityAccessManagementServer
 	credentialManager *credential.CredentialManager
-	adminSigningKey   security.SigningKey
+	adminGuard        *security.Guard
+	oidcProviderStore integration.OIDCProviderStore
+	roleStore         integration.RoleStore
 }
 
-// NewIamGrpcServer creates a new IAM gRPC server. If adminSigningKey is empty
-// the service runs unauthenticated; otherwise every RPC requires a Bearer
-// token signed with the key.
-func NewIamGrpcServer(credentialManager *credential.CredentialManager, adminSigningKey security.SigningKey) *IamGrpcServer {
+// NewIamGrpcServer creates a new IAM gRPC server. If adminGuard has no write
+// signing key the service runs unauthenticated; otherwise every RPC requires a
+// Bearer token signed with that key or its previous key. The guard's keys
+// follow the filer's reloads.
+func NewIamGrpcServer(credentialManager *credential.CredentialManager, adminGuard *security.Guard) *IamGrpcServer {
 	return &IamGrpcServer{
 		credentialManager: credentialManager,
-		adminSigningKey:   adminSigningKey,
+		adminGuard:        adminGuard,
 	}
 }
 
@@ -42,30 +44,11 @@ func NewIamGrpcServer(credentialManager *credential.CredentialManager, adminSign
 // When no signing key is configured the service runs unauthenticated and this
 // check is a no-op.
 func (s *IamGrpcServer) checkAdminAuth(ctx context.Context) error {
-	if len(s.adminSigningKey) == 0 {
+	signingKey, previousSigningKey := s.adminGuard.VerificationKeys(true)
+	if len(signingKey) == 0 {
 		return nil
 	}
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return status.Error(codes.Unauthenticated, "missing metadata")
-	}
-	authHeaders := md.Get("authorization")
-	if len(authHeaders) == 0 {
-		return status.Error(codes.Unauthenticated, "missing authorization metadata")
-	}
-	// RFC 6750 §2.1: the "Bearer" auth-scheme name is case-insensitive.
-	// Tolerate surrounding whitespace and any spacing between scheme and token.
-	raw := strings.TrimSpace(authHeaders[0])
-	parts := strings.Fields(raw)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
-		return status.Error(codes.Unauthenticated, "authorization header must use Bearer scheme")
-	}
-	token := parts[1]
-	parsed, err := security.DecodeJwt(s.adminSigningKey, security.EncodedJwt(token), &security.SeaweedFilerAdminClaims{})
-	if err != nil || parsed == nil || !parsed.Valid {
-		return status.Error(codes.Unauthenticated, "invalid admin token")
-	}
-	return nil
+	return security.CheckGrpcAdminToken(ctx, signingKey, previousSigningKey)
 }
 
 //////////////////////////////////////////////////
@@ -474,6 +457,18 @@ func (s *IamGrpcServer) DeletePolicy(ctx context.Context, req *iam_pb.DeletePoli
 
 	if s.credentialManager == nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "credential manager is not configured")
+	}
+
+	// Roles attach policies by name; deleting one still attached would let a
+	// policy created later under that name take effect on the role.
+	if s.roleStore != nil {
+		roles, err := integration.RolesAttachingPolicy(ctx, s.roleStore, req.Name)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "check role attachments: %v", err)
+		}
+		if len(roles) > 0 {
+			return nil, status.Errorf(codes.FailedPrecondition, "policy %s is attached to role %s", req.Name, roles[0])
+		}
 	}
 
 	err := s.credentialManager.DeletePolicy(ctx, req.Name)

@@ -11,15 +11,18 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
         <div class="d-sm-flex align-items-center justify-content-between mb-4">
             <div>
                 <h1 class="h3 mb-0 text-gray-800">
-                    <i class="fas fa-users me-2"></i>Object Store Users
+                    <i class="bi bi-people me-2"></i>Object Store Users
                 </h1>
                 <p class="mb-0 text-muted">Manage S3 API users and their access credentials</p>
             </div>
             <div class="d-flex gap-2">
+                <button type="button" class="btn btn-outline-primary" onclick="exportUsers()">
+                    <i class="bi bi-download me-1"></i>Export
+                </button>
                 <button type="button" class="btn btn-primary"
                         data-bs-toggle="modal"
                         data-bs-target="#createUserModal">
-                    <i class="fas fa-plus me-1"></i>Create User
+                    <i class="bi bi-plus me-1"></i>Create User
                 </button>
             </div>
         </div>
@@ -39,47 +42,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 </div>
                             </div>
                             <div class="col-auto">
-                                <i class="fas fa-users fa-2x text-gray-300"></i>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="col-xl-3 col-md-6 mb-4">
-                <div class="card border-left-success shadow h-100 py-2">
-                    <div class="card-body">
-                        <div class="row no-gutters align-items-center">
-                            <div class="col mr-2">
-                                <div class="text-xs font-weight-bold text-success text-uppercase mb-1">
-                                    Total Users
-                                </div>
-                                <div class="h5 mb-0 font-weight-bold text-gray-800">
-                                    {fmt.Sprintf("%d", len(data.Users))}
-                                </div>
-                            </div>
-                            <div class="col-auto">
-                                <i class="fas fa-user-check fa-2x text-gray-300"></i>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="col-xl-3 col-md-6 mb-4">
-                <div class="card border-left-info shadow h-100 py-2">
-                    <div class="card-body">
-                        <div class="row no-gutters align-items-center">
-                            <div class="col mr-2">
-                                <div class="text-xs font-weight-bold text-info text-uppercase mb-1">
-                                    Last Updated
-                                </div>
-                                <div class="h6 mb-0 font-weight-bold text-gray-800">
-                                    {data.LastUpdated.Format("15:04")}
-                                </div>
-                            </div>
-                            <div class="col-auto">
-                                <i class="fas fa-clock fa-2x text-gray-300"></i>
+                                <i class="bi bi-people icon-2x text-gray-300"></i>
                             </div>
                         </div>
                     </div>
@@ -91,22 +54,6 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
         <div class="row">
             <div class="col-12">
                 <div class="card shadow mb-4">
-                    <div class="card-header py-3 d-flex flex-row align-items-center justify-content-between">
-                        <h6 class="m-0 font-weight-bold text-primary">
-                            <i class="fas fa-users me-2"></i>Object Store Users
-                        </h6>
-                        <div class="dropdown no-arrow">
-                            <a class="dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown">
-                                <i class="fas fa-ellipsis-v fa-sm fa-fw text-gray-400"></i>
-                            </a>
-                            <div class="dropdown-menu dropdown-menu-right shadow animated--fade-in">
-                                <div class="dropdown-header">Actions:</div>
-                                <a class="dropdown-item" href="#" onclick="exportUsers()">
-                                    <i class="fas fa-download me-2"></i>Export List
-                                </a>
-                            </div>
-                        </div>
-                    </div>
                     <div class="card-body">
                         <div class="table-responsive">
                             <table class="table table-hover" width="100%" cellspacing="0" id="usersTable">
@@ -123,7 +70,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                         <tr>
                                             <td>
                                                 <div class="d-flex align-items-center">
-                                                    <i class="fas fa-user me-2 text-muted"></i>
+                                                    <i class="bi bi-person me-2 text-muted"></i>
                                                     <strong>{user.Username}</strong>
                                                     if user.IsStatic {
                                                         <span class="badge bg-secondary ms-2" title="Loaded from config file (read-only)">static</span>
@@ -138,24 +85,24 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                                 <div class="btn-group btn-group-sm" role="group">
                                                     <button type="button" class="btn btn-outline-info"
                                                             data-action="show-user-details" data-username={ user.Username }>
-                                                        <i class="fas fa-info-circle"></i>
+                                                        <i class="bi bi-info-circle"></i>
                                                     </button>
                                                     if !user.IsStatic {
                                                         <button type="button" class="btn btn-outline-primary"
                                                                 data-action="edit-user" data-username={ user.Username }>
-                                                            <i class="fas fa-edit"></i>
+                                                            <i class="bi bi-pencil-square"></i>
                                                         </button>
                                                     }
                                                     if user.Username != "anonymous" && !user.IsStatic {
                                                         <button type="button" class="btn btn-outline-secondary"
                                                                 data-action="manage-access-keys" data-username={ user.Username }>
-                                                            <i class="fas fa-key"></i>
+                                                            <i class="bi bi-key"></i>
                                                         </button>
                                                     }
                                                     if !user.IsStatic {
                                                         <button type="button" class="btn btn-outline-danger"
                                                                 data-action="delete-user" data-username={ user.Username }>
-                                                            <i class="fas fa-trash"></i>
+                                                            <i class="bi bi-trash"></i>
                                                         </button>
                                                     }
                                                 </div>
@@ -165,7 +112,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                     if len(data.Users) == 0 {
                                         <tr>
                                             <td colspan="4" class="text-center text-muted py-4">
-                                                <i class="fas fa-users fa-3x mb-3 text-muted"></i>
+                                                <i class="bi bi-people icon-3x mb-3 text-muted"></i>
                                                 <div>
                                                     <h5>No users found</h5>
                                                     <p>Create your first object store user to get started.</p>
@@ -185,7 +132,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
         <div class="row">
             <div class="col-12">
                 <small class="text-muted">
-                    <i class="fas fa-clock me-1"></i>
+                    <i class="bi bi-clock me-1"></i>
                     Last updated: {data.LastUpdated.Format("2006-01-02 15:04:05")}
                 </small>
             </div>
@@ -198,7 +145,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             <div class="modal-content">
                 <div class="modal-header">
                     <h5 class="modal-title">
-                        <i class="fas fa-user-plus me-2"></i>Create New User
+                        <i class="bi bi-person-plus me-2"></i>Create New User
                     </h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
@@ -230,6 +177,8 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 <option value="Write">Write</option>
                                 <option value="List">List</option>
                                 <option value="Tagging">Tagging</option>
+                                <option value="ReadAcp" title="Needed for GET ?acl on buckets and objects">Read ACL (ReadAcp)</option>
+                                <option value="WriteAcp" title="Needed for PUT ?acl and for uploads that send x-amz-acl or x-amz-grant-* headers">Write ACL (WriteAcp)</option>
                                 <optgroup label="Object Lock Permissions">
                                     <option value="BypassGovernanceRetention">Bypass Governance Retention</option>
                                     <option value="GetObjectRetention">Get Object Retention</option>
@@ -242,6 +191,11 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 <optgroup label="Bucket Policy Permissions">
                                     <option value="PutBucketPolicy">Put Bucket Policy</option>
                                     <option value="DeleteBucketPolicy">Delete Bucket Policy</option>
+                                </optgroup>
+                                <optgroup label="Bucket Configuration Permissions">
+                                    <option value="PutBucketCors">Put Bucket CORS</option>
+                                    <option value="DeleteBucketCors">Delete Bucket CORS</option>
+                                    <option value="PutBucketVersioning">Put Bucket Versioning</option>
                                 </optgroup>
                                 <optgroup label="S3 Tables Permissions">
                                     <option value="S3TablesAdmin">S3 Tables Admin (Full Access)</option>
@@ -323,7 +277,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             <div class="modal-content">
                 <div class="modal-header">
                     <h5 class="modal-title">
-                        <i class="fas fa-user-edit me-2"></i>Edit User
+                        <i class="bi bi-person-gear me-2"></i>Edit User
                     </h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
@@ -342,6 +296,8 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 <option value="Write">Write</option>
                                 <option value="List">List</option>
                                 <option value="Tagging">Tagging</option>
+                                <option value="ReadAcp" title="Needed for GET ?acl on buckets and objects">Read ACL (ReadAcp)</option>
+                                <option value="WriteAcp" title="Needed for PUT ?acl and for uploads that send x-amz-acl or x-amz-grant-* headers">Write ACL (WriteAcp)</option>
                                 <optgroup label="Object Lock Permissions">
                                     <option value="BypassGovernanceRetention">Bypass Governance Retention</option>
                                     <option value="GetObjectRetention">Get Object Retention</option>
@@ -354,6 +310,11 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 <optgroup label="Bucket Policy Permissions">
                                     <option value="PutBucketPolicy">Put Bucket Policy</option>
                                     <option value="DeleteBucketPolicy">Delete Bucket Policy</option>
+                                </optgroup>
+                                <optgroup label="Bucket Configuration Permissions">
+                                    <option value="PutBucketCors">Put Bucket CORS</option>
+                                    <option value="DeleteBucketCors">Delete Bucket CORS</option>
+                                    <option value="PutBucketVersioning">Put Bucket Versioning</option>
                                 </optgroup>
                                 <optgroup label="S3 Tables Permissions">
                                     <option value="S3TablesAdmin">S3 Tables Admin (Full Access)</option>
@@ -405,6 +366,11 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 <small class="form-text text-muted">Hold Ctrl/Cmd to select multiple buckets</small>
                             </div>
                         </div>
+                        <div class="mb-3" id="editUnshownActionsGroup" style="display: none;">
+                            <label class="form-label">Other Bucket Permissions</label>
+                            <small class="form-text text-muted d-block mb-2">Grants the permission and bucket pickers above cannot show. Uncheck a grant to remove it.</small>
+                            <div id="editUnshownActions"></div>
+                        </div>
                         <div class="mb-3">
                             <label for="editPolicies" class="form-label">Attached Policies</label>
                             <select multiple class="form-control" id="editPolicies" name="policies" size="5">
@@ -422,7 +388,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 </select>
                                 <button class="btn btn-outline-primary" type="button" onclick="addUserToGroupFromEdit()"
                                         aria-label="Add user to group" title="Add user to group">
-                                    <i class="fas fa-plus"></i>
+                                    <i class="bi bi-plus"></i>
                                 </button>
                             </div>
                         </div>
@@ -442,7 +408,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             <div class="modal-content">
                 <div class="modal-header">
                     <h5 class="modal-title">
-                        <i class="fas fa-user me-2"></i>User Details
+                        <i class="bi bi-person me-2"></i>User Details
                     </h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
@@ -462,7 +428,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             <div class="modal-content">
                 <div class="modal-header">
                     <h5 class="modal-title">
-                        <i class="fas fa-key me-2"></i>Manage Access Keys
+                        <i class="bi bi-key me-2"></i>Manage Access Keys
                     </h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
@@ -470,7 +436,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                     <div class="d-flex justify-content-between align-items-center mb-3">
                         <h6>Access Keys for <span id="accessKeysUsername"></span></h6>
                         <button type="button" class="btn btn-primary btn-sm" onclick="toggleCreateKeyForm()">
-                            <i class="fas fa-plus me-1"></i>Create New Key
+                            <i class="bi bi-plus me-1"></i>Create New Key
                         </button>
                     </div>
                     <div id="createKeyForm" class="card mb-3" style="display: none;">
@@ -485,7 +451,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                                 <div class="input-group input-group-sm">
                                     <input type="password" class="form-control form-control-sm" id="newSecretKeyInput" placeholder="Auto-generated if empty" minlength="8" maxlength="128">
                                     <button class="btn btn-outline-secondary" type="button" onclick="toggleSecretKeyVisibility()" aria-label="Toggle secret key visibility">
-                                        <i class="fas fa-eye" id="secretKeyToggleIcon"></i>
+                                        <i class="bi bi-eye" id="secretKeyToggleIcon"></i>
                                     </button>
                                 </div>
                             </div>
@@ -739,14 +705,9 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 isAdmin: false,
                 permissions: [],
                 applyToAll: false,
-                specificBuckets: []
+                specificBuckets: [],
+                unshownActions: []
             };
-
-            // Check if user has Admin permission
-            if (actions.includes('Admin')) {
-                result.isAdmin = true;
-                return result;
-            }
 
             // Separate bucket-scoped from global actions
             const bucketActions = [];
@@ -756,42 +717,65 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 if (action.startsWith('s3tables:')) {
                     const actionValue = action.slice('s3tables:'.length);
                     if (actionValue === '*') {
-                        globalBucketPerms.push('S3TablesAdmin');
+                        globalBucketPerms.push({ permission: 'S3TablesAdmin', action: action });
                         return;
                     }
                     const parts = actionValue.split(':');
                     const perm = parts[0];
-                    const bucket = parts.length > 1 ? parts.slice(1).join(':').replace(/\/\*$/, '') : '';
+                    const bucket = parts.length > 1 ? parts.slice(1).join(':') : '';
                     if (bucket) {
-                        bucketActions.push({ permission: perm, bucketId: 's3tables:' + bucket });
+                        bucketActions.push({ permission: perm, bucketId: 's3tables:' + bucket, action: action });
                     } else {
-                        globalBucketPerms.push(perm);
+                        globalBucketPerms.push({ permission: perm, action: action });
                     }
                 } else if (action.includes(':')) {
                     const parts = action.split(':');
                     const perm = parts[0];
-                    const bucket = parts.slice(1).join(':').replace(/\/\*$/, '');
-                    bucketActions.push({ permission: perm, bucketId: 's3:' + bucket });
+                    const bucket = parts.slice(1).join(':');
+                    bucketActions.push({ permission: perm, bucketId: 's3:' + bucket, action: action });
                 } else {
-                    globalBucketPerms.push(action);
+                    globalBucketPerms.push({ permission: action, action: action });
                 }
             });
 
+            const listed = globalBucketPerms.filter(gp => hasPickerOption('editActions', gp.permission));
+            const unlisted = globalBucketPerms.filter(gp => !listed.includes(gp)).map(gp => gp.action);
+
+            if (actions.includes('Admin')) {
+                result.isAdmin = true;
+                result.permissions = listed.map(gp => gp.permission);
+                result.unshownActions = unlisted.concat(bucketActions.map(ba => ba.action));
+                return result;
+            }
+
             // If we have global bucket permissions (no colon), they apply to all buckets
             if (globalBucketPerms.length > 0) {
-                result.permissions = globalBucketPerms;
+                result.permissions = listed.map(gp => gp.permission);
                 result.applyToAll = true;
+                result.unshownActions = unlisted.concat(bucketActions.map(ba => ba.action));
             } else if (bucketActions.length > 0) {
-                // Get unique permissions and buckets
+                // The form saves every permission on every selected bucket, so it can
+                // show the grants only when they cover that full product with listed options.
                 const perms = [...new Set(bucketActions.map(ba => ba.permission))];
                 const buckets = [...new Set(bucketActions.map(ba => ba.bucketId))];
+                const pairs = new Set(bucketActions.map(ba => JSON.stringify([ba.permission, ba.bucketId])));
+                const allListed = perms.every(perm => hasPickerOption('editActions', perm)) &&
+                    buckets.every(bucketId => hasPickerOption('editSelectedBuckets', bucketId));
 
-                result.permissions = perms;
-                result.applyToAll = false;
-                result.specificBuckets = buckets;
+                if (allListed && pairs.size === perms.length * buckets.length) {
+                    result.permissions = perms;
+                    result.specificBuckets = buckets;
+                } else {
+                    result.unshownActions = bucketActions.map(ba => ba.action);
+                }
             }
 
             return result;
+        }
+
+        function hasPickerOption(selectId, value) {
+            const select = document.getElementById(selectId);
+            return !!select && Array.from(select.options).some(option => option.value === value);
         }
 
         function parseBucketOptionValue(value) {
@@ -802,6 +786,32 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 return { type: 's3', name: value.slice('s3:'.length) };
             }
             return { type: 's3', name: value };
+        }
+
+        function renderUnshownActions(actions) {
+            const container = document.getElementById('editUnshownActions');
+            container.replaceChildren();
+            actions.forEach((action, i) => {
+                const wrapper = document.createElement('div');
+                wrapper.className = 'form-check';
+                const input = document.createElement('input');
+                input.className = 'form-check-input';
+                input.type = 'checkbox';
+                input.id = 'editUnshownAction' + i;
+                input.value = action;
+                input.checked = true;
+                const label = document.createElement('label');
+                label.className = 'form-check-label';
+                label.htmlFor = input.id;
+                label.textContent = action;
+                wrapper.append(input, label);
+                container.appendChild(wrapper);
+            });
+            document.getElementById('editUnshownActionsGroup').style.display = actions.length > 0 ? '' : 'none';
+        }
+
+        function selectedUnshownActions() {
+            return Array.from(document.querySelectorAll('#editUnshownActions input:checked')).map(input => input.value);
         }
 
         // Build bucket permission action strings using original permissions dropdown
@@ -943,6 +953,12 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                     const user = await response.json();
 
                     // Populate edit form
+                    renderUnshownActions([]);
+                    document.getElementById('editAllBuckets').checked = true;
+                    Array.from(document.getElementById('editSelectedBuckets').options).forEach(option => {
+                        option.selected = false;
+                    });
+                    toggleBucketList('edit');
                     document.getElementById('editUsername').value = username;
                     document.getElementById('editEmail').value = user.email || '';
 
@@ -963,14 +979,13 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                     // Populate bucket permissions using original permissions dropdown
                     if (user.actions && user.actions.length > 0) {
                         const bucketPerms = parseBucketPermissions(user.actions);
+                        renderUnshownActions(bucketPerms.unshownActions);
 
                         // Set permissions in the original multi-select
                         const actionsSelect = document.getElementById('editActions');
                         if (actionsSelect) {
                             Array.from(actionsSelect.options).forEach(option => {
-                                if (bucketPerms.isAdmin && option.value === 'Admin') {
-                                    option.selected = true;
-                                } else if (!bucketPerms.isAdmin && bucketPerms.permissions.includes(option.value)) {
+                                if (bucketPerms.permissions.includes(option.value)) {
                                     option.selected = true;
                                 }
                             });
@@ -1145,7 +1160,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                         badge.className = 'badge bg-primary me-1 mb-1';
                         badge.textContent = group + ' ';
                         const removeIcon = document.createElement('i');
-                        removeIcon.className = 'fas fa-times ms-1';
+                        removeIcon.className = 'bi bi-x ms-1';
                         removeIcon.style.cursor = 'pointer';
                         removeIcon.setAttribute('aria-label', 'Remove from group ' + group);
                         removeIcon.setAttribute('title', 'Remove from group');
@@ -1232,15 +1247,15 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 return;
             }
 
-            // Validate that permissions are not empty
-            if (!allActions || allActions.length === 0) {
+            const actions = [...new Set([...allActions, ...selectedUnshownActions()])];
+            if (actions.length === 0) {
                 showAlert('At least one permission must be selected', 'error');
                 return;
             }
 
             const userData = {
                 email: document.getElementById('editEmail').value,
-                actions: allActions,
+                actions: actions,
                 policy_names: Array.from(document.getElementById('editPolicies').selectedOptions).map(option => option.value)
             };
 
@@ -1351,11 +1366,11 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
                 keysHtml += '<td>';
                 // Add "View Secret" button with data attributes
                 keysHtml += '<button class="btn btn-outline-secondary btn-sm me-2 view-secret-btn" data-access-key="' + escapeHtml(key.access_key) + '" data-secret-key="' + escapeHtml(key.secret_key) + '">';
-                keysHtml += '<i class="fas fa-eye"></i> View Secret';
+                keysHtml += '<i class="bi bi-eye"></i> View Secret';
                 keysHtml += '</button>';
                 // Delete button
                 keysHtml += '<button class="btn btn-outline-danger btn-sm delete-access-key-btn" data-username="' + escapeHtml(user.username) + '" data-access-key="' + escapeHtml(key.access_key) + '">';
-                keysHtml += '<i class="fas fa-trash"></i> Delete';
+                keysHtml += '<i class="bi bi-trash"></i> Delete';
                 keysHtml += '</button>';
                 keysHtml += '</td>';
                 keysHtml += '</tr>';
@@ -1426,7 +1441,7 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             document.getElementById('newAccessKeyInput').value = '';
             document.getElementById('newSecretKeyInput').value = '';
             document.getElementById('newSecretKeyInput').type = 'password';
-            document.getElementById('secretKeyToggleIcon').className = 'fas fa-eye';
+            document.getElementById('secretKeyToggleIcon').className = 'bi bi-eye';
         }
 
         // Toggle create key form visibility
@@ -1445,10 +1460,10 @@ templ ObjectStoreUsers(data dash.ObjectStoreUsersData) {
             const icon = document.getElementById('secretKeyToggleIcon');
             if (input.type === 'password') {
                 input.type = 'text';
-                icon.className = 'fas fa-eye-slash';
+                icon.className = 'bi bi-eye-slash';
             } else {
                 input.type = 'password';
-                icon.className = 'fas fa-eye';
+                icon.className = 'bi bi-eye';
             }
         }
 

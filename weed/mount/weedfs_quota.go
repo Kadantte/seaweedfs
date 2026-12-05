@@ -56,16 +56,22 @@ func (wfs *WFS) GetUncommittedBytes() int64 {
 // IsOverQuotaWithUncommitted checks if quota is exceeded including uncommitted writes.
 // This provides real-time quota enforcement between periodic checks.
 func (wfs *WFS) IsOverQuotaWithUncommitted() bool {
+	return wfs.isOverQuotaAfter(0)
+}
+
+// isOverQuotaAfter reports whether charging growth more bytes on top of the
+// uncommitted writes would exceed the quota.
+func (wfs *WFS) isOverQuotaAfter(growth uint64) bool {
 	if wfs.option.Quota <= 0 {
 		return false
 	}
 	if wfs.IsOverQuota {
 		return true
 	}
-	// Check if uncommitted writes would exceed quota
 	uncommitted := atomic.LoadInt64(&uncommittedBytes)
 	_, usedSize := wfs.diskSizes()
-	return (int64(usedSize) + uncommitted) > wfs.option.Quota
+	headroom := wfs.option.Quota - int64(usedSize) - uncommitted
+	return headroom < 0 || growth > uint64(headroom)
 }
 
 func (wfs *WFS) loopCheckQuota() {
@@ -110,7 +116,7 @@ func (wfs *WFS) getQuotaCheckInterval() time.Duration {
 }
 
 func (wfs *WFS) checkQuotaOnce() {
-	err := wfs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 
 		request := &filer_pb.StatisticsRequest{
 			Collection:  wfs.option.Collection,
@@ -119,7 +125,7 @@ func (wfs *WFS) checkQuotaOnce() {
 			DiskType:    string(wfs.option.DiskType),
 		}
 
-		resp, err := client.Statistics(context.Background(), request)
+		resp, err := client.Statistics(ctx, request)
 		if err != nil {
 			glog.V(0).Infof("reading quota usage %v: %v", request, err)
 			return err
@@ -127,10 +133,12 @@ func (wfs *WFS) checkQuotaOnce() {
 		glog.V(4).Infof("read quota usage: %+v", resp)
 
 		// Update the stats cache with latest filer data
+		wfs.stats.Lock()
 		wfs.stats.UsedSize = resp.UsedSize
 		wfs.stats.TotalSize = resp.TotalSize
 		wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
 		wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
+		wfs.stats.Unlock()
 
 		// Reset uncommitted counter since we now have fresh data from filer
 		wfs.ResetUncommittedBytes()

@@ -110,7 +110,7 @@ func (store *HbaseStore) DeleteEntry(ctx context.Context, path util.FullPath) (e
 	return store.doDelete(ctx, store.cfMetaDir, []byte(path))
 }
 
-func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.FullPath) (err error) {
+func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.FullPath) error {
 
 	family := map[string][]string{store.cfMetaDir: {COLUMN_NAME}}
 	expectedPrefix := []byte(path.Child(""))
@@ -123,8 +123,11 @@ func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.Ful
 	defer scanner.Close()
 	for {
 		res, err := scanner.Next()
-		if err != nil {
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			return err
 		}
 		if len(res.Cells) == 0 {
 			continue
@@ -140,13 +143,11 @@ func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.Ful
 			continue
 		}
 
-		err = store.doDelete(ctx, store.cfMetaDir, cell.Row)
-		if err != nil {
-			break
+		if err := store.doDelete(ctx, store.cfMetaDir, cell.Row); err != nil {
+			return err
 		}
-
 	}
-	return
+	return nil
 }
 
 func (store *HbaseStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (string, error) {
@@ -156,7 +157,11 @@ func (store *HbaseStore) ListDirectoryEntries(ctx context.Context, dirPath util.
 func (store *HbaseStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, prefix string, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {
 	family := map[string][]string{store.cfMetaDir: {COLUMN_NAME}}
 	expectedPrefix := []byte(dirPath.Child(prefix))
-	scan, err := hrpc.NewScanRange(ctx, store.table, expectedPrefix, nil, hrpc.Families(family))
+	scanStart := expectedPrefix
+	if resumeKey := []byte(dirPath.Child(startFileName)); bytes.Compare(resumeKey, scanStart) > 0 {
+		scanStart = resumeKey
+	}
+	scan, err := hrpc.NewScanRange(ctx, store.table, scanStart, nil, hrpc.Families(family))
 	if err != nil {
 		return lastFileName, err
 	}
@@ -188,7 +193,7 @@ func (store *HbaseStore) ListDirectoryPrefixedEntries(ctx context.Context, dirPa
 
 		value := cell.Value
 
-		if fileName == startFileName && !includeStartFile {
+		if fileName < startFileName || (fileName == startFileName && !includeStartFile) {
 			continue
 		}
 

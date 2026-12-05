@@ -4,7 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"path"
 	"testing"
 
 	"github.com/gorilla/mux"
@@ -21,13 +21,49 @@ type fakeLookupFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	entry     *filer_pb.Entry
 	lookupErr error
+	lookups   int
+	failAfter int
+	failErr   error
+	deleted   []string
+	updateErr error
+	txnResp   *filer_pb.ObjectTransactionResponse
+	txnErr    error
+	txnSeen   []*filer_pb.ObjectTransactionRequest
 }
 
 func (f *fakeLookupFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.lookups++
+	if f.failAfter > 0 && f.lookups > f.failAfter {
+		return nil, f.failErr
+	}
 	if f.lookupErr != nil {
 		return nil, f.lookupErr
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: f.entry}, nil
+}
+
+func (f *fakeLookupFiler) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.deleted = append(f.deleted, path.Join(req.Directory, req.Name))
+	f.entry = nil
+	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+func (f *fakeLookupFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (f *fakeLookupFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.txnSeen = append(f.txnSeen, req)
+	if f.txnErr != nil {
+		return nil, f.txnErr
+	}
+	if f.txnResp != nil {
+		return f.txnResp, nil
+	}
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func newHeadBucketTestServer(t *testing.T, impl filer_pb.SeaweedFilerServer) *S3ApiServer {
@@ -48,19 +84,16 @@ func TestHeadBucketSeparatesLookupFailureFromMissingBucket(t *testing.T) {
 		name     string
 		filer    *fakeLookupFiler
 		wantCode int
-		wantBody string
 	}{
 		{
 			name:     "transient lookup failure",
 			filer:    &fakeLookupFiler{lookupErr: status.Error(codes.Internal, "filer store unavailable")},
 			wantCode: http.StatusInternalServerError,
-			wantBody: "<Code>InternalError</Code>",
 		},
 		{
 			name:     "missing bucket",
 			filer:    &fakeLookupFiler{},
 			wantCode: http.StatusNotFound,
-			wantBody: "<Code>NoSuchBucket</Code>",
 		},
 		{
 			name:     "existing bucket",
@@ -80,8 +113,10 @@ func TestHeadBucketSeparatesLookupFailureFromMissingBucket(t *testing.T) {
 			if rr.Code != tc.wantCode {
 				t.Fatalf("status = %d, want %d: %s", rr.Code, tc.wantCode, rr.Body.String())
 			}
-			if tc.wantBody != "" && !strings.Contains(rr.Body.String(), tc.wantBody) {
-				t.Fatalf("body = %s, want %s", rr.Body.String(), tc.wantBody)
+			// HEAD returns the status without an XML error body, including for
+			// lookup failures and missing buckets.
+			if rr.Body.Len() != 0 {
+				t.Fatalf("HEAD response must have an empty body, got %q", rr.Body.String())
 			}
 		})
 	}

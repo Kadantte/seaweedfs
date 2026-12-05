@@ -179,19 +179,15 @@ func TestCheckGovernanceBypassPermissionIntegrationBehavior(t *testing.T) {
 	// This test documents the expected behavior when checkGovernanceBypassPermission
 	// is called with a full IAM system:
 	//
-	// 1. Function calls s3a.iam.authRequest() with the bypass action
+	// 1. Function calls s3a.iam.authRequest() with the base bypass action;
+	//    authRequest derives the bucket and object resource from the request.
 	// 2. If authRequest returns errCode != s3err.ErrNone, function returns false
-	// 3. If authRequest succeeds, function checks identity.CanDo() with the bypass action
-	// 4. If CanDo() returns true, function returns true
-	// 5. If bypass permission fails, function checks admin action with identity.CanDo()
-	// 6. If admin action succeeds, function returns true and logs admin access
-	// 7. If all checks fail, function returns false
+	// 3. If authRequest succeeds through a legacy action, IAM/STS policy, bucket
+	//    policy, or Admin grant, function returns true without a second legacy check.
 	//
 	// The function correctly uses:
 	// - s3_constants.ACTION_BYPASS_GOVERNANCE_RETENTION for bypass permission
-	// - s3_constants.ACTION_ADMIN for admin permission
-	// - Proper resource path generation with bucket/object format
-	// - Trimming of leading slashes from object names
+	// - The normal authRequest resource and Admin semantics
 }
 
 // TestGovernanceBypassPermission was removed because it tested the old
@@ -244,6 +240,18 @@ func TestGovernanceBypassHeader(t *testing.T) {
 			description:    "Header with 'true' value should enable bypass",
 		},
 		{
+			name:           "bypass_header_title_case",
+			headerValue:    "True",
+			expectedResult: true,
+			description:    "botocore and the AWS CLI send 'True'",
+		},
+		{
+			name:           "bypass_header_upper_case",
+			headerValue:    "TRUE",
+			expectedResult: true,
+			description:    "Header value is case-insensitive",
+		},
+		{
 			name:           "bypass_header_false",
 			headerValue:    "false",
 			expectedResult: false,
@@ -270,7 +278,7 @@ func TestGovernanceBypassHeader(t *testing.T) {
 				req.Header.Set("x-amz-bypass-governance-retention", tt.headerValue)
 			}
 
-			result := req.Header.Get("x-amz-bypass-governance-retention") == "true"
+			result := governanceBypassRequested(req)
 
 			if result != tt.expectedResult {
 				t.Errorf("bypass header check = %v, want %v. %s", result, tt.expectedResult, tt.description)
@@ -454,7 +462,7 @@ func TestGovernancePermissionHTTPFlow(t *testing.T) {
 			}
 
 			// Test the header processing logic used in handlers
-			bypassGovernance := req.Header.Get("x-amz-bypass-governance-retention") == "true"
+			bypassGovernance := governanceBypassRequested(req)
 
 			if bypassGovernance != tt.expectedBypassGovernance {
 				t.Errorf("Expected bypassGovernance to be %v, got %v", tt.expectedBypassGovernance, bypassGovernance)
@@ -475,7 +483,7 @@ func TestGovernancePermissionMethodCalls(t *testing.T) {
 		// Extract parameters as done in the handler
 		bucket, object := s3_constants.GetBucketAndObject(req)
 		versionId := req.URL.Query().Get("versionId")
-		bypassGovernance := req.Header.Get("x-amz-bypass-governance-retention") == "true"
+		bypassGovernance := governanceBypassRequested(req)
 
 		// Verify the parameters are extracted correctly
 		// Note: The actual bucket and object extraction depends on the URL structure
@@ -495,7 +503,7 @@ func TestGovernancePermissionMethodCalls(t *testing.T) {
 
 		// Extract parameters as done in the handler
 		bucket, object := s3_constants.GetBucketAndObject(req)
-		bypassGovernance := req.Header.Get("x-amz-bypass-governance-retention") == "true"
+		bypassGovernance := governanceBypassRequested(req)
 		versioningEnabled := true // Would be determined by isVersioningEnabled(bucket)
 
 		// Verify the parameters are extracted correctly

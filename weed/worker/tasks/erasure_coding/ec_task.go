@@ -15,12 +15,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/worker_pb"
+	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	storagetypes "github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types"
 	"github.com/seaweedfs/seaweedfs/weed/worker/types/base"
@@ -36,6 +38,11 @@ type ErasureCodingTask struct {
 	workDir        string
 	progress       float64
 	grpcDialOption grpc.DialOption
+	// workerAddress is weed worker -address (host:port). Not a volume URL;
+	// late-bind matches replica hostnames against HostKey(workerAddress).
+	workerAddress string
+
+	masterAddresses []string
 
 	// EC parameters
 	dataShards       int32
@@ -52,10 +59,18 @@ type ErasureCodingTask struct {
 	// re-delete and remove the now-EC .vif those servers share.
 	emptyReplicasDeleted map[string]bool
 
+	// expireAtSec is the source volume's TTL expiry read with the file copy;
+	// it goes into the .vif so the EC volume honors the collection's TTL.
+	expireAtSec uint64
+
 	// encodedBlockSize is the shard block layout WriteEcFiles actually encoded
 	// with, read back off the EC context. Every holder must report serving the
 	// same one before the source volume may be deleted.
 	encodedBlockSize int64
+
+	// maxShardTransfers is the optional global cap for shard fan-out.
+	// nil = no cap (one in-flight per dest disk/node); 0 = sequential; N>0 = cap.
+	maxShardTransfers *int
 }
 
 // NewErasureCodingTask creates a new unified EC task instance
@@ -86,6 +101,9 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 	t.parityShards = ecParams.ParityShards
 	t.sourceDiskType = ecParams.SourceDiskType
 	t.encodeTsNs = ecParams.EncodeTsNs
+	if master := strings.TrimSpace(ecParams.MasterClient); len(t.masterAddresses) == 0 && master != "" {
+		t.masterAddresses = []string{master}
+	}
 	t.workDir = ecParams.WorkingDir
 	t.targets = params.Targets // Get unified targets
 	t.sources = params.Sources // Get unified sources
@@ -173,11 +191,9 @@ func (t *ErasureCodingTask) Execute(ctx context.Context, params *worker_pb.TaskP
 		return fmt.Errorf("EC preflight failed for volume %d: %w", t.volumeID, err)
 	}
 
-	// Step 1: Mark all replicas readonly, then reconcile them and select the most
-	// complete replica as the encode source. Encoding a stale replica and then
-	// deleting the originals would silently lose entries that exist only on another
-	// replica; SyncAndSelectBestReplica builds the union onto the best replica first
-	// (mirrors the shell ec.encode best-replica selection).
+	// Step 1: Mark all replicas readonly, then compare live .idx NeedleId
+	// sets. A mismatch or idx read error aborts encode and does not build a union.
+	// The encode source is late-bound only when the sets match.
 	t.ReportProgressWithStage(10.0, "Marking volume readonly")
 	t.GetLogger().Info("Marking volume readonly")
 	if err := t.markReplicasReadonly(ctx); err != nil {
@@ -383,27 +399,46 @@ func (t *ErasureCodingTask) markReplicasReadonly(ctx context.Context) error {
 	return nil
 }
 
-// syncAndSelectSourceReplica reconciles the volume's replicas (building the union
-// of all live entries onto the most complete one) and switches the encode source
-// to that replica, so a stale replica is never the basis of the encode.
+// syncAndSelectSourceReplica compares live .idx sets after every replica is
+// readonly. Matching sets late-bind the encode source; a mismatch or idx RPC
+// error aborts without unioning replicas.
 func (t *ErasureCodingTask) syncAndSelectSourceReplica() error {
 	locs := t.replicaLocations()
-	if len(locs) <= 1 {
-		return nil // single replica: nothing to reconcile
+	workerAddr := strings.TrimSpace(t.workerAddress)
+	if workerAddr == "" {
+		workerAddr, _ = os.Hostname()
 	}
+	prefer := lateBindSourceToWorkerHost(t.server, workerAddr, locs)
 	var buf bytes.Buffer
-	best, err := volume_replica.SyncAndSelectBestReplica(t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, locs, "", &buf)
+	best, err := volume_replica.SelectSourceIfIndexesMatch(t.grpcDialOption, needle.VolumeId(t.volumeID), t.collection, locs, prefer, &buf)
 	if out := strings.TrimSpace(buf.String()); out != "" {
-		glog.Infof("EC encode replica sync for volume %d:\n%s", t.volumeID, out)
+		glog.Infof("EC encode replica idx compare for volume %d:\n%s", t.volumeID, out)
 	}
 	if err != nil {
 		return err
 	}
 	if best.Url != "" && best.Url != t.server {
-		glog.Infof("EC encode: using best replica %s as source for volume %d (was %s)", best.Url, t.volumeID, t.server)
+		glog.Infof("EC encode: late-binding source %s for volume %d (was %s)", best.Url, t.volumeID, t.server)
 		t.server = best.Url
 	}
 	return nil
+}
+
+// lateBindSourceToWorkerHost returns the replica on the worker -address host
+// (any port), keeping current when no replica shares that host. Worker address
+// is not a volume URL. Safe to prefer: the idx gate only honors it for a
+// replica that holds the agreed live set.
+func lateBindSourceToWorkerHost(current, workerAddress string, locs []wdclient.Location) string {
+	workerHost := util.HostKey(workerAddress)
+	if workerHost == "" {
+		return current
+	}
+	for _, l := range locs {
+		if util.HostKey(l.Url) == workerHost {
+			return l.Url
+		}
+	}
+	return current
 }
 
 // rollbackReadonly is a best-effort restore of every replica markReplicasReadonly
@@ -430,33 +465,60 @@ func (t *ErasureCodingTask) rollbackReadonly(_ context.Context) {
 	}
 }
 
+// ecCopyAttempts bounds how often the pinned file pair copy restarts after a
+// concurrent compaction bumps the source's CompactionRevision mid-copy.
+const ecCopyAttempts = 3
+
 // copyVolumeFilesToWorker copies .idx and .dat files from source server to local worker.
 // The .idx is copied first, then .dat. Both copies are capped to the sizes reported by
-// ReadVolumeFileStatus. If a write lands after .idx is copied, .dat may include extra
-// data not referenced by .idx (harmless). The reverse (idx referencing data past .dat)
-// is caught by verifyDatIdxConsistency in generateEcShardsLocally.
+// ReadVolumeFileStatus and pinned to its CompactionRevision so they come from the same
+// volume generation. A concurrent vacuum bumps that revision mid-copy, so a compaction
+// failure restarts the pair under a freshly read revision.
 func (t *ErasureCodingTask) copyVolumeFilesToWorker(ctx context.Context, workDir string) (map[string]string, error) {
 	localFiles := make(map[string]string)
 
-	fileStatus, err := t.readSourceVolumeFileStatus(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read source volume file status: %w", err)
+	var copyErr error
+	for attempt := 0; attempt < ecCopyAttempts; attempt++ {
+		fileStatus, err := t.readSourceVolumeFileStatus(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read source volume file status: %w", err)
+		}
+		t.expireAtSec = fileStatus.GetExpireAtSec()
+		if t.expireAtSec == 0 {
+			// Volume servers that predate the top-level field still carry the
+			// expiry in the nested .vif once SaveVolumeInfo has stamped it.
+			t.expireAtSec = fileStatus.GetVolumeInfo().GetExpireAtSec()
+		}
+
+		t.GetLogger().WithFields(map[string]interface{}{
+			"volume_id":           t.volumeID,
+			"source":              t.server,
+			"working_dir":         workDir,
+			"compaction_revision": fileStatus.GetCompactionRevision(),
+			"dat_file_size_bytes": fileStatus.GetDatFileSize(),
+			"idx_file_size_bytes": fileStatus.GetIdxFileSize(),
+		}).Info("Starting volume file copy from source server")
+
+		if copyErr = t.copyVolumeFilePair(ctx, workDir, fileStatus, localFiles); copyErr == nil {
+			return localFiles, nil
+		}
+		if !isVolumeCompactedError(copyErr) || ctx.Err() != nil {
+			return nil, copyErr
+		}
+		glog.Warningf("volume %d on %s compacted during EC file copy, restarting with fresh file status: %v", t.volumeID, t.server, copyErr)
 	}
+	return nil, copyErr
+}
 
-	t.GetLogger().WithFields(map[string]interface{}{
-		"volume_id":           t.volumeID,
-		"source":              t.server,
-		"working_dir":         workDir,
-		"compaction_revision": fileStatus.GetCompactionRevision(),
-		"dat_file_size_bytes": fileStatus.GetDatFileSize(),
-		"idx_file_size_bytes": fileStatus.GetIdxFileSize(),
-	}).Info("Starting volume file copy from source server")
-
-	// Copy .idx file FIRST — if a write lands on the source after this copy,
-	// the .dat copy will include the new data but .idx won't reference it.
+// copyVolumeFilePair copies .idx first, then .dat, pinned to the compaction
+// revision in fileStatus. If a write lands after .idx is copied, .dat may
+// include extra data not referenced by .idx (harmless). The reverse (idx
+// referencing data past .dat) is caught by verifyDatIdxConsistency in
+// generateEcShardsLocally.
+func (t *ErasureCodingTask) copyVolumeFilePair(ctx context.Context, workDir string, fileStatus *volume_server_pb.ReadVolumeFileStatusResponse, localFiles map[string]string) error {
 	idxFile := filepath.Join(workDir, fmt.Sprintf("%d.idx", t.volumeID))
 	if err := t.copyFileFromSource(ctx, ".idx", idxFile, fileStatus.GetCompactionRevision(), fileStatus.GetIdxFileSize()); err != nil {
-		return nil, fmt.Errorf("failed to copy .idx file: %w", err)
+		return fmt.Errorf("failed to copy .idx file: %w", err)
 	}
 	localFiles["idx"] = idxFile
 
@@ -472,7 +534,7 @@ func (t *ErasureCodingTask) copyVolumeFilesToWorker(ctx context.Context, workDir
 	// Copy .dat file SECOND — guaranteed to have at least as much data as .idx references.
 	datFile := filepath.Join(workDir, fmt.Sprintf("%d.dat", t.volumeID))
 	if err := t.copyFileFromSource(ctx, ".dat", datFile, fileStatus.GetCompactionRevision(), fileStatus.GetDatFileSize()); err != nil {
-		return nil, fmt.Errorf("failed to copy .dat file: %w", err)
+		return fmt.Errorf("failed to copy .dat file: %w", err)
 	}
 	localFiles["dat"] = datFile
 
@@ -485,7 +547,13 @@ func (t *ErasureCodingTask) copyVolumeFilesToWorker(ctx context.Context, workDir
 		}).Info("Volume data file copied successfully")
 	}
 
-	return localFiles, nil
+	return nil
+}
+
+// isVolumeCompactedError matches the failure CopyFile returns when the source
+// volume's CompactionRevision moved past the pinned one mid-copy.
+func isVolumeCompactedError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "is compacted")
 }
 
 func (t *ErasureCodingTask) readSourceVolumeFileStatus(ctx context.Context) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
@@ -679,6 +747,7 @@ func (t *ErasureCodingTask) generateEcShardsLocally(localFiles map[string]string
 	volumeInfo := &volume_server_pb.VolumeInfo{
 		Version:       uint32(needle.GetCurrentVersion()),
 		EcShardConfig: ecShardConfig,
+		ExpireAtSec:   t.expireAtSec,
 	}
 	// The decoder resolves the shard block layout from the encode-time .dat
 	// size; without it, decoding falls back to inferring the layout from the
@@ -738,7 +807,9 @@ func (t *ErasureCodingTask) generateEcShardsLocally(localFiles map[string]string
 // distributeEcShards distributes locally generated EC shards to destination servers
 // using pre-assigned shard IDs from planning phase
 func (t *ErasureCodingTask) distributeEcShards(shardFiles map[string]string) error {
-	assignment, err := erasure_coding.DistributeEcShards(t.volumeID, t.collection, t.targets, shardFiles, t.grpcDialOption, t.GetLogger())
+	assignment, err := erasure_coding.DistributeEcShards(t.volumeID, t.collection, t.targets, shardFiles, t.grpcDialOption, t.GetLogger(), &erasure_coding.ShardDistributionOptions{
+		MaxShardTransfers: t.maxShardTransfers,
+	})
 	if err != nil {
 		return err
 	}
@@ -802,6 +873,14 @@ func (t *ErasureCodingTask) verifyEcShardsBeforeDelete(ctx context.Context) erro
 			"per_server": summary,
 			"error":      err.Error(),
 		}).Error("EC holders disagree on the shard block layout — source volume will be kept")
+		return err
+	}
+	if err := erasure_coding.RequireAgreedEncodeRun(t.volumeID, perServer); err != nil {
+		t.GetLogger().WithFields(map[string]interface{}{
+			"volume_id":  t.volumeID,
+			"per_server": summary,
+			"error":      err.Error(),
+		}).Error("EC holders serve shards of different encode runs — source volume will be kept")
 		return err
 	}
 
@@ -1011,7 +1090,28 @@ func (t *ErasureCodingTask) ensureCleanEcStart(ctx context.Context) error {
 	if t.server == "" && len(t.getReplicas()) == 0 {
 		return fmt.Errorf("no source replica for volume %d", t.volumeID)
 	}
+	if err := t.checkReplicasPresent(ctx); err != nil {
+		return err
+	}
 	return t.cleanupStaleEcShards(ctx)
+}
+
+// checkReplicasPresent refuses a plan whose regular replica is gone, as in a
+// replayed job whose earlier run already committed the EC copy and deleted
+// the source: wiping the shards then would destroy the only copy.
+func (t *ErasureCodingTask) checkReplicasPresent(ctx context.Context) error {
+	for _, loc := range t.replicaLocations() {
+		addr := loc.ServerAddress()
+		err := operation.WithVolumeServerClient(false, addr, t.grpcDialOption,
+			func(client volume_server_pb.VolumeServerClient) error {
+				_, e := client.ReadVolumeFileStatus(ctx, &volume_server_pb.ReadVolumeFileStatusRequest{VolumeId: t.volumeID})
+				return e
+			})
+		if err != nil {
+			return fmt.Errorf("regular replica of volume %d on %s: %w; refusing to clear EC shards", t.volumeID, addr, err)
+		}
+	}
+	return nil
 }
 
 // rollbackDistribute undoes a failed attempt that had already begun writing EC
@@ -1046,12 +1146,14 @@ func (t *ErasureCodingTask) rollbackDistribute(_ context.Context) {
 
 // cleanupStaleEcShards unmounts and deletes any EC shards for this volume on
 // destinations from a previous failed encode. Targets every node we plan to
-// write to (t.targets) plus every node detection saw EC shards on (t.sources
-// with ShardIds set), and issues the cleanup over the full shard range so a
-// stale topology snapshot — or shards landed by a prior attempt that haven't
-// heartbeated yet — cannot leave the mounted-volume guard tripped during
-// distributeEcShards. Called from the Step 0 preflight (ensureCleanEcStart) and
-// from rollbackDistribute.
+// write to (t.targets), every node detection saw EC shards on (t.sources
+// with ShardIds set) and every holder the master lists now, and issues the
+// cleanup over the full shard range so a stale topology snapshot — or shards
+// landed by a prior attempt that haven't heartbeated yet — cannot leave the
+// mounted-volume guard tripped during distributeEcShards. A holder outside
+// the plan must be cleared too, or its leftover shards end up beside the new
+// encode. Called from the Step 0 preflight (ensureCleanEcStart) and from
+// rollbackDistribute.
 //
 // Teardown is UNFENCED (encodeTsNs=0 -> the server's blanket teardown), which
 // wipes every EC artifact for this volume on every disk regardless of
@@ -1080,13 +1182,22 @@ func (t *ErasureCodingTask) cleanupStaleEcShards(ctx context.Context) error {
 		}
 		nodes[target.Node] = struct{}{}
 	}
-	if len(nodes) == 0 {
-		return nil
+
+	var cleanupErrors []string
+	if len(t.masterAddresses) > 0 {
+		holders, err := pluginworker.LookupEcVolumeLocations(ctx, t.masterAddresses, t.grpcDialOption, t.volumeID)
+		if err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Sprintf("masters %v: lookup EC shard holders: %v", t.masterAddresses, err))
+		}
+		for _, holder := range holders {
+			if !containsServerAddress(nodes, holder) {
+				nodes[string(holder)] = struct{}{}
+			}
+		}
 	}
 
 	allShards := fullShardIdRange(t.dataShards, t.parityShards)
 
-	var cleanupErrors []string
 	for node := range nodes {
 		t.GetLogger().WithFields(map[string]interface{}{
 			"volume_id":   t.volumeID,
@@ -1112,6 +1223,15 @@ func (t *ErasureCodingTask) cleanupStaleEcShards(ctx context.Context) error {
 			len(cleanupErrors), strings.Join(cleanupErrors, "; "))
 	}
 	return nil
+}
+
+func containsServerAddress(nodes map[string]struct{}, address pb.ServerAddress) bool {
+	for node := range nodes {
+		if address.Equals(pb.ServerAddress(node)) {
+			return true
+		}
+	}
+	return false
 }
 
 // fullShardIdRange builds [0..total-1] for unmount/delete RPCs. Falls back

@@ -37,6 +37,10 @@ type NeedleMapper interface {
 	ReadIndexEntry(n int64) (key NeedleId, offset Offset, size Size, err error)
 }
 
+type batchIndexRollbacker interface {
+	truncateIndex(offset int64) error
+}
+
 type baseNeedleMapper struct {
 	mapMetric
 
@@ -49,6 +53,10 @@ type TempNeedleMapper interface {
 	NeedleMapper
 	DoOffsetLoading(v *Volume, indexFile *os.File, startFrom uint64) error
 	UpdateNeedleMap(v *Volume, indexFile *os.File, opts *opt.Options, ldbTimeout int64) error
+}
+
+func (nm *baseNeedleMapper) IndexFile() *os.File {
+	return nm.indexFile
 }
 
 func (nm *baseNeedleMapper) IndexFileSize() uint64 {
@@ -73,6 +81,17 @@ func (nm *baseNeedleMapper) appendToIndexFile(key NeedleId, offset Offset, size 
 
 func (nm *baseNeedleMapper) Sync() error {
 	return nm.indexFile.Sync()
+}
+
+func (nm *baseNeedleMapper) truncateIndex(offset int64) error {
+	nm.indexFileAccessLock.Lock()
+	defer nm.indexFileAccessLock.Unlock()
+
+	if err := nm.indexFile.Truncate(offset); err != nil {
+		return err
+	}
+	nm.indexFileOffset = offset
+	return nil
 }
 
 func (nm *baseNeedleMapper) ReadIndexEntry(n int64) (key NeedleId, offset Offset, size Size, err error) {

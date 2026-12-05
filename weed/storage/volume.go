@@ -1,10 +1,12 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 )
@@ -31,14 +35,27 @@ type Volume struct {
 	needleMapKind      NeedleMapKind
 	noWriteOrDelete    bool // if readonly, either noWriteOrDelete or noWriteCanDelete
 	noWriteCanDelete   bool // if readonly, either noWriteOrDelete or noWriteCanDelete
+	ioUnavailable      bool
+	ioUnavailableError string
 	noWriteLock        sync.RWMutex
 	hasRemoteFile      atomic.Bool // if the volume is tiered: data lives in a remote backend
 	MemoryMapMaxSizeMb uint32
 
 	super_block.SuperBlock
 
-	dataFileAccessLock   sync.RWMutex
+	dataFileAccessLock sync.RWMutex
+	// Serializes a data-file mutation with the sync that makes it durable:
+	// write, delete, lifecycle and compaction paths hold it for their whole
+	// critical section, while the fsync itself runs with dataFileAccessLock
+	// released so readers of this volume do not wait on it.
+	dataFileSyncLock     sync.Mutex
 	superBlockAccessLock sync.Mutex
+	// statusLock orders a compaction commit's start against status reads, so
+	// that while commitStatus is set no read queues behind the commit's
+	// exclusive dataFileAccessLock.
+	statusLock      sync.Mutex
+	commitStatus    *volumeStatus
+	commitFootprint uint64
 
 	// The batch worker exists only once the volume takes a durable write. Most
 	// never do -- read-only, remote-tiered, or written without fsync -- and a
@@ -48,92 +65,29 @@ type Volume struct {
 	asyncRequestsChan chan *needle.AsyncRequest
 	asyncWorkerClosed bool
 
-	lastModifiedTsSeconds uint64 // unix time in seconds
-	lastAppendAtNs        uint64 // unix time in nanoseconds
+	pendingWrites pendingWrites
+
+	lastModifiedTsSeconds    uint64         // unix time in seconds
+	lastAppendAtNs           uint64         // unix time in nanoseconds
+	lastWriteAppendAtNs      uint64         // AppendAtNs of the newest write; tombstones don't move it
+	lastWriteNeedleKey       types.NeedleId // the write behind the watermark
+	lastWriteDeleted         bool           // that write was deleted, so recovery has to rescan
+	keepLastModifiedTsOnLoad bool
 
 	lastCompactIndexOffset uint64
 	lastCompactRevision    uint16
 	ldbTimeout             int64
 
 	isCompactionInProgress atomic.Bool
-	lastDiskCheckNs        atomic.Int64 // unix time in nanoseconds for phantom volume detection
+	loadGeneration         atomic.Uint64 // changes on every load, including a compaction commit
+	lastDiskCheckNs        atomic.Int64  // unix time in nanoseconds for phantom volume detection
 
 	volumeInfoRWLock sync.RWMutex
 	volumeInfo       *volume_server_pb.VolumeInfo
 	location         *DiskLocation
 	diskId           uint32 // ID of this volume's disk in Store.Locations array
 
-	// lastIoError is the most recent EIO from a read/write/delete; cleared
-	// on the next successful or non-EIO op. lastIoErrorCount tracks
-	// consecutive EIOs so CollectHeartbeat can require a sustained failure
-	// before unmounting the replica — protects against a transient
-	// hardware/network blip hitting multiple replicas at once and
-	// stranding the only good copy.
-	//
-	// ioErrorQuarantined is sticky: once CollectHeartbeat sees the streak
-	// cross IoErrorTolerance it sets this and never clears it on its own.
-	// A subsequent successful read clears the streak counter but must NOT
-	// un-quarantine the volume — only MarkVolumeWritable does that, after
-	// an operator has decided the disk is healthy. Without the sticky
-	// bit, one good read between heartbeats would silently put a known-
-	// bad replica back into rotation.
-	//
-	// All four fields are guarded together so the heartbeat reader sees
-	// a consistent snapshot.
-	lastIoError        error
-	lastIoErrorCount   int32
-	ioErrorQuarantined bool
-	lastIoErrorLock    sync.RWMutex
-}
-
-// noteIoError records an EIO and increments the consecutive-error
-// counter. Caller has already verified errors.Is(err, syscall.EIO).
-func (v *Volume) noteIoError(err error) {
-	v.lastIoErrorLock.Lock()
-	defer v.lastIoErrorLock.Unlock()
-	v.lastIoError = err
-	v.lastIoErrorCount++
-}
-
-// clearIoError resets the EIO streak counter only. The sticky quarantine
-// bit set by CollectHeartbeat is intentionally left alone — recovery is
-// an operator decision via MarkVolumeWritable. Called on any successful
-// op or on a non-EIO error (which still breaks the EIO streak; only
-// sustained EIOs are diagnostic of a failing volume).
-func (v *Volume) clearIoError() {
-	v.lastIoErrorLock.Lock()
-	defer v.lastIoErrorLock.Unlock()
-	v.lastIoError = nil
-	v.lastIoErrorCount = 0
-}
-
-// resetIoErrorState clears both the EIO streak and the sticky quarantine
-// flag. Used by MarkVolumeWritable to rejoin a previously-quarantined
-// replica; if the disk is still bad, the next failed op re-arms the
-// streak.
-func (v *Volume) resetIoErrorState() {
-	v.lastIoErrorLock.Lock()
-	defer v.lastIoErrorLock.Unlock()
-	v.lastIoError = nil
-	v.lastIoErrorCount = 0
-	v.ioErrorQuarantined = false
-}
-
-// markIoQuarantined sets the sticky quarantine flag. Idempotent; safe
-// to call from CollectHeartbeat each pass while the volume remains
-// quarantined.
-func (v *Volume) markIoQuarantined() {
-	v.lastIoErrorLock.Lock()
-	defer v.lastIoErrorLock.Unlock()
-	v.ioErrorQuarantined = true
-}
-
-// getIoErrorState returns the latest EIO, the consecutive-EIO count,
-// and the sticky quarantine flag as one consistent snapshot.
-func (v *Volume) getIoErrorState() (error, int32, bool) {
-	v.lastIoErrorLock.RLock()
-	defer v.lastIoErrorLock.RUnlock()
-	return v.lastIoError, v.lastIoErrorCount, v.ioErrorQuarantined
+	IoErrorTracker
 }
 
 func NewVolume(dirname string, dirIdx string, collection string, id needle.VolumeId, needleMapKind NeedleMapKind, replicaPlacement *super_block.ReplicaPlacement, ttl *needle.TTL, preallocate int64, ver needle.Version, memoryMapMaxSizeMb uint32, ldbTimeout int64) (v *Volume, e error) {
@@ -189,6 +143,8 @@ func (v *Volume) FileName(ext string) (fileName string) {
 // gone. A no-op when the index already lives in newIdxDir. A derived .ldb is
 // not moved: the reload rebuilds it in newIdxDir from the .idx.
 func (v *Volume) RelocateIndexTo(newIdxDir string) error {
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
 
@@ -235,10 +191,39 @@ func (v *Volume) RelocateIndexTo(newIdxDir string) error {
 func (v *Volume) Version() needle.Version {
 	v.superBlockAccessLock.Lock()
 	defer v.superBlockAccessLock.Unlock()
-	if v.volumeInfo.Version != 0 {
+	if v.volumeInfo.Version != 0 && v.SuperBlock.Version != needle.Version(v.volumeInfo.Version) {
 		v.SuperBlock.Version = needle.Version(v.volumeInfo.Version)
 	}
 	return v.SuperBlock.Version
+}
+
+// UpdateReplicaPlacement records rp in the live volume — the in-memory .vif
+// copy and the superblock — and rewrites the .dat header when the data file
+// is local. Keeps a mounted volume consistent with the .vif the caller just
+// configured on disk, so heartbeats and later compactions report and rewrite
+// the same placement.
+func (v *Volume) UpdateReplicaPlacement(rp *super_block.ReplicaPlacement) error {
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	v.superBlockAccessLock.Lock()
+	defer v.superBlockAccessLock.Unlock()
+	v.volumeInfoRWLock.Lock()
+	defer v.volumeInfoRWLock.Unlock()
+
+	v.SuperBlock.ReplicaPlacement = rp
+	if v.volumeInfo != nil {
+		v.volumeInfo.Replication = rp.String()
+	}
+	diskFile, ok := v.DataBackend.(*backend.DiskFile)
+	if !ok {
+		return nil // remote-tiered: the .vif carries the placement
+	}
+	if _, err := diskFile.WriteAt(v.SuperBlock.Bytes(), 0); err != nil {
+		return fmt.Errorf("volume %d failed to write superblock: %v", v.Id, err)
+	}
+	return diskFile.Sync()
 }
 
 func (v *Volume) FileStat() (datSize uint64, idxSize uint64, modTime time.Time) {
@@ -255,6 +240,34 @@ func (v *Volume) FileStat() (datSize uint64, idxSize uint64, modTime time.Time) 
 	}
 	glog.V(0).Infof("Failed to read file size %s %v", v.DataBackend.Name(), e)
 	return // -1 causes integer overflow and the volume to become unwritable.
+}
+
+// diskFootprint is the .dat and .idx bytes UnUsedSpace counts against the
+// volume, a preallocated .dat in full. While a commit holds the volume it is
+// the footprint the commit started from.
+func (v *Volume) diskFootprint() uint64 {
+	v.statusLock.Lock()
+	if v.commitStatus != nil {
+		defer v.statusLock.Unlock()
+		return v.commitFootprint
+	}
+	v.dataFileAccessLock.RLock()
+	v.statusLock.Unlock()
+	defer v.dataFileAccessLock.RUnlock()
+
+	if v.DataBackend == nil {
+		return 0
+	}
+	var datSize, idxSize uint64
+	if datFileSize, _, e := v.DataBackend.GetStat(); e == nil {
+		datSize, idxSize = uint64(datFileSize), v.nm.IndexFileSize()
+	}
+	if df, ok := v.DataBackend.(*backend.DiskFile); ok {
+		if fi, err := df.File.Stat(); err == nil {
+			datSize = max(datSize, AllocatedSize(fi))
+		}
+	}
+	return datSize + idxSize
 }
 
 func (v *Volume) ContentSize() uint64 {
@@ -287,6 +300,17 @@ func (v *Volume) doIsEmpty() (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// doIsGarbage reports whether every byte ever written is already deleted —
+// the same all-garbage state vacuum measures, checked against the byte
+// counters because the count counters drift on reload.
+func (v *Volume) doIsGarbage() bool {
+	if v.nm == nil {
+		return false
+	}
+	contentSize := v.nm.ContentSize()
+	return contentSize > 0 && v.nm.DeletedSize() >= contentSize
 }
 
 func (v *Volume) DeletedSize() uint64 {
@@ -339,32 +363,41 @@ func (v *Volume) DiskType() types.DiskType {
 }
 
 func (v *Volume) SyncToDisk() {
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
-	if v.nm != nil {
-		if err := v.nm.Sync(); err != nil {
+	// Flush with the access lock dropped so readers are not stalled by the
+	// fsync; writers and file swaps stay excluded by dataFileSyncLock.
+	nm, backend := v.nm, v.DataBackend
+	v.dataFileAccessLock.Unlock()
+	if nm != nil {
+		if err := nm.Sync(); err != nil {
 			glog.Warningf("Volume Close fail to sync volume idx %d", v.Id)
 		}
 	}
-	if v.DataBackend != nil {
-		if err := v.DataBackend.Sync(); err != nil {
+	if backend != nil {
+		if err := backend.Sync(); err != nil {
 			glog.Warningf("Volume Close fail to sync volume %d", v.Id)
 		}
 	}
+	v.dataFileAccessLock.Lock()
 }
 
 // Close cleanly shuts down this volume
 func (v *Volume) Close() {
 	// Wait for any in-progress compaction to finish and claim the flag so no
 	// new compaction can start. This must happen BEFORE acquiring
-	// dataFileAccessLock to avoid deadlocking with CommitCompact which holds
-	// the flag while waiting for the lock.
+	// dataFileSyncLock and dataFileAccessLock to avoid deadlocking with
+	// CommitCompact which holds the flag while waiting for the locks.
 	for !v.isCompactionInProgress.CompareAndSwap(false, true) {
 		time.Sleep(521 * time.Millisecond)
 		glog.Warningf("Volume Close wait for compaction %d", v.Id)
 	}
 	defer v.isCompactionInProgress.Store(false)
 
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
 
@@ -380,6 +413,8 @@ func (v *Volume) Close() {
 // stale-false flag would make doDeleteRequest skip the new .dat's tombstones and
 // disable the phantom-.dat guard.
 func (v *Volume) SwapDataBackend(newBackend backend.BackendStorageFile, hasRemoteFile bool) {
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
 	v.swapDataBackendLocked(newBackend, hasRemoteFile)
@@ -442,6 +477,25 @@ func (v *Volume) expired(contentSize uint64, volumeSizeLimit uint64) bool {
 	return false
 }
 
+// ExpireAtSec is when this volume's data becomes garbage, counted from its last
+// write. Counting from the current time instead let every .vif rewrite -- a
+// read-only mark, a tier upload, an EC encode -- hand an already expiring volume
+// another full TTL. Zero when the volume has no TTL.
+func (v *Volume) ExpireAtSec() uint64 {
+	if v.Ttl == nil {
+		return 0
+	}
+	ttlSeconds := v.Ttl.ToSeconds()
+	if ttlSeconds == 0 {
+		return 0
+	}
+	lastWriteSec := v.lastModifiedTsSeconds
+	if lastWriteSec == 0 {
+		lastWriteSec = uint64(time.Now().Unix())
+	}
+	return lastWriteSec + ttlSeconds
+}
+
 // wait either maxDelayMinutes or 10% of ttl minutes
 func (v *Volume) expiredLongEnough(maxDelayMinutes uint32) bool {
 	if v.Ttl == nil || v.Ttl.Minutes() == 0 {
@@ -458,23 +512,74 @@ func (v *Volume) expiredLongEnough(maxDelayMinutes uint32) bool {
 	return false
 }
 
-func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, modTime time.Time, fileCount, deletedCount, deletedSize uint64, ok bool) {
+// volumeStatus is what collectStatus reports about a loaded volume.
+type volumeStatus struct {
+	maxFileKey      types.NeedleId
+	datFileSize     int64
+	modTime         time.Time
+	fileCount       uint64
+	deletedCount    uint64
+	deletedSize     uint64
+	compactRevision uint16
+}
+
+func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
+	v.statusLock.Lock()
+	if pinned := v.commitStatus; pinned != nil {
+		v.statusLock.Unlock()
+		return *pinned, true
+	}
 	v.dataFileAccessLock.RLock()
+	v.statusLock.Unlock()
 	defer v.dataFileAccessLock.RUnlock()
 
 	if v.nm == nil || v.DataBackend == nil {
 		return
 	}
 
-	ok = true
+	status.maxFileKey = v.nm.MaxFileKey()
+	status.datFileSize, status.modTime, _ = v.DataBackend.GetStat()
+	status.fileCount = uint64(v.nm.FileCount())
+	status.deletedCount = uint64(v.nm.DeletedCount())
+	status.deletedSize = v.nm.DeletedSize()
+	status.compactRevision = v.SuperBlock.CompactionRevision
+	return status, true
+}
 
-	maxFileKey = v.nm.MaxFileKey()
-	datFileSize, modTime, _ = v.DataBackend.GetStat()
-	fileCount = uint64(v.nm.FileCount())
-	deletedCount = uint64(v.nm.DeletedCount())
-	deletedSize = v.nm.DeletedSize()
+// holdStatusForCommit pins what collectStatus reports to the volume's status
+// as a compaction commit starts. The commit holds dataFileAccessLock across
+// makeupDiff and the reload, which on a large volume outlasts the master's
+// heartbeat timeout, and the heartbeat reads every volume of the server in
+// turn. The returned func lets status reads see the live volume again.
+func (v *Volume) holdStatusForCommit() (release func()) {
+	status, ok := v.collectStatus()
+	if !ok {
+		return func() {}
+	}
+	footprint := v.diskFootprint()
+	v.statusLock.Lock()
+	v.commitStatus, v.commitFootprint = &status, footprint
+	v.statusLock.Unlock()
+	return func() {
+		v.statusLock.Lock()
+		v.commitStatus = nil
+		v.statusLock.Unlock()
+	}
+}
 
-	return
+// dataFileMissing confirms a missing .dat while holding the compaction claim:
+// a commit on Windows removes the .dat before it renames the compacted one in.
+// settled is false when a compaction holds the claim and the check must wait.
+func (v *Volume) dataFileMissing() (missing, settled bool) {
+	if _, err := os.Stat(v.FileName(".dat")); !os.IsNotExist(err) {
+		return false, true
+	}
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return false, false
+	}
+	defer v.isCompactionInProgress.Store(false)
+	_, err := os.Stat(v.FileName(".dat"))
+	return os.IsNotExist(err), true
 }
 
 // ToVolumeInformationMessage fills into with what the master is told about this
@@ -482,9 +587,10 @@ func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, 
 // the volumes it reports fills the same message for all the rest.
 func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMessage) (types.NeedleId, *master_pb.VolumeInformationMessage) {
 
-	maxFileKey, volumeSize, modTime, fileCount, deletedCount, deletedSize, ok := v.collectStatus()
+	status, ok := v.collectStatus()
 
 	if !ok {
+		glog.Warningf("Volume %d: needle map or data file is closed - not reporting to master", v.Id)
 		return 0, nil
 	}
 
@@ -493,16 +599,19 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	// disk-path operation can ever succeed. Skip remote-tiered volumes, whose .dat
 	// legitimately lives in cloud storage. Only a present .dat is cached for 30s; a
 	// missing one is re-checked every heartbeat so the volume stays suppressed until
-	// the file returns. See github.com/seaweedfs/seaweedfs/issues/10004
-	if fileCount > 0 && !v.HasRemoteFile() {
+	// the file returns.
+	if status.fileCount > 0 && !v.HasRemoteFile() {
 		const diskCheckIntervalNs = 30 * int64(time.Second)
 		now := time.Now().UnixNano()
 		if now-v.lastDiskCheckNs.Load() > diskCheckIntervalNs {
-			if _, err := os.Stat(v.FileName(".dat")); os.IsNotExist(err) {
+			missing, settled := v.dataFileMissing()
+			if missing {
 				glog.Warningf("Volume %d: data file %s missing (held open as deleted FD) - not reporting to master", v.Id, v.FileName(".dat"))
 				return 0, nil
 			}
-			v.lastDiskCheckNs.Store(now)
+			if settled {
+				v.lastDiskCheckNs.Store(now)
+			}
 		}
 	}
 
@@ -511,22 +620,22 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 		volumeInfo = &master_pb.VolumeInformationMessage{}
 	}
 	volumeInfo.Id = uint32(v.Id)
-	volumeInfo.Size = uint64(volumeSize)
+	volumeInfo.Size = uint64(status.datFileSize)
 	volumeInfo.Collection = v.Collection
-	volumeInfo.FileCount = fileCount
-	volumeInfo.DeleteCount = deletedCount
-	volumeInfo.DeletedByteCount = deletedSize
-	volumeInfo.ReadOnly = v.IsReadOnly()
+	volumeInfo.FileCount = status.fileCount
+	volumeInfo.DeleteCount = status.deletedCount
+	volumeInfo.DeletedByteCount = status.deletedSize
+	volumeInfo.ReadOnly, volumeInfo.ReadOnlyCanDelete = v.reportedReadOnly()
 	volumeInfo.ReplicaPlacement = uint32(v.ReplicaPlacement.Byte())
 	volumeInfo.Version = uint32(v.Version())
 	volumeInfo.Ttl = v.Ttl.ToUint32()
-	volumeInfo.CompactRevision = uint32(v.SuperBlock.CompactionRevision)
-	volumeInfo.ModifiedAtSecond = modTime.Unix()
+	volumeInfo.CompactRevision = uint32(status.compactRevision)
+	volumeInfo.ModifiedAtSecond = status.modTime.Unix()
 	volumeInfo.DiskType = string(v.location.DiskType)
 	volumeInfo.DiskId = v.diskId
 	volumeInfo.RemoteStorageName, volumeInfo.RemoteStorageKey = v.RemoteStorageNameKey()
 
-	return maxFileKey, volumeInfo
+	return status.maxFileKey, volumeInfo
 }
 
 func (v *Volume) RemoteStorageNameKey() (storageName, storageKey string) {
@@ -544,11 +653,27 @@ func (v *Volume) IsReadOnly() bool {
 	return readOnly
 }
 
+// CheckWritable is the up-front refusal WriteVolumeNeedle applies before it
+// touches the volume: it returns an error wrapping ErrorReadOnly when the volume
+// refuses writes (read-only flags, unavailable I/O or a low disk), nil otherwise.
+// Callers that act before the write, such as a replica fan-out, use it to refuse
+// a write the local volume is bound to reject. The volume can still turn
+// read-only after this returns, so the write itself re-checks.
+func (v *Volume) CheckWritable() error {
+	if v.IsReadOnly() {
+		return fmt.Errorf("volume %d is %w", v.Id, ErrorReadOnly)
+	}
+	return nil
+}
+
 // ReadOnlyReasons reports whether the volume refuses writes and why, reading the
 // flags once so the reasons cannot disagree with the verdict.
 func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete, diskSpaceLow bool) {
 	v.noWriteLock.RLock()
 	noWriteOrDelete, noWriteCanDelete = v.noWriteOrDelete, v.noWriteCanDelete
+	if v.ioUnavailable {
+		noWriteOrDelete = true
+	}
 	v.noWriteLock.RUnlock()
 	// The location is attached when the volume joins a disk location, which is
 	// after NewVolume hands it back.
@@ -556,10 +681,105 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 	return noWriteOrDelete || noWriteCanDelete || diskSpaceLow, noWriteOrDelete, noWriteCanDelete, diskSpaceLow
 }
 
-func (v *Volume) PersistReadOnly(readOnly bool, canDelete bool) {
+// reportedReadOnly is what the master is told: low disk space still lets
+// deletes through, only noWriteOrDelete refuses them.
+func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
+	readOnly, noWriteOrDelete, _, _ := v.ReadOnlyReasons()
+	return readOnly, readOnly && !noWriteOrDelete
+}
+
+var errVolumeUnavailable = errors.New("volume unavailable")
+
+func (v *Volume) UnavailableError() error {
+	v.noWriteLock.RLock()
+	unavailable := v.ioUnavailable
+	reason := v.ioUnavailableError
+	v.noWriteLock.RUnlock()
+	if !unavailable {
+		return nil
+	}
+	if reason == "" {
+		return fmt.Errorf("volume %d is unavailable: %w", v.Id, errVolumeUnavailable)
+	}
+	return fmt.Errorf("volume %d is unavailable: %s: %w", v.Id, reason, errVolumeUnavailable)
+}
+
+func (v *Volume) markIoUnavailable(err error) {
+	v.noWriteLock.Lock()
+	v.noWriteOrDelete = true
+	v.ioUnavailable = true
+	v.ioUnavailableError = err.Error()
+	v.noWriteLock.Unlock()
+	v.markIoQuarantined()
+
+	if persistErr := v.persistUnavailable(err.Error()); persistErr != nil {
+		glog.Warningf("volume %d: failed to persist unavailable marker: %v", v.Id, persistErr)
+	}
+	if v.volumeInfo != nil {
+		if persistErr := v.PersistReadOnly(true, false); persistErr != nil {
+			glog.Warningf("volume %d: failed to persist unavailable state: %v", v.Id, persistErr)
+		}
+	}
+	glog.Errorf("volume %d entered unavailable state after failed recovery: %v", v.Id, err)
+}
+
+// persistUnavailable records the failed-recovery state so a reload keeps the
+// volume unavailable instead of serving an unverified .dat/index pair.
+func (v *Volume) persistUnavailable(reason string) error {
+	marker := v.FileName(".unavailable")
+	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(reason); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return util.FsyncDir(v.dir)
+}
+
+// restoreUnavailable re-arms the in-memory state the .unavailable marker
+// recorded. The marker is deleted manually once the volume pair is verified.
+func (v *Volume) restoreUnavailable() {
+	reason, err := os.ReadFile(v.FileName(".unavailable"))
+	if err != nil {
+		return
+	}
+	v.noWriteLock.Lock()
+	v.noWriteOrDelete = true
+	v.ioUnavailable = true
+	v.ioUnavailableError = strings.TrimSpace(string(reason))
+	v.noWriteLock.Unlock()
+	v.markIoQuarantined()
+	glog.Warningf("volume %d is unavailable: %s", v.Id, v.ioUnavailableError)
+}
+
+func (v *Volume) PersistReadOnly(readOnly bool, canDelete bool) error {
 	v.volumeInfoRWLock.Lock()
 	defer v.volumeInfoRWLock.Unlock()
+	prevReadOnly := v.volumeInfo.ReadOnly
+	prevReadOnlyCanDelete := v.volumeInfo.ReadOnlyCanDelete
 	v.volumeInfo.ReadOnly = readOnly
 	v.volumeInfo.ReadOnlyCanDelete = readOnly && canDelete
-	v.SaveVolumeInfo()
+	if err := v.SaveVolumeInfo(); err != nil {
+		// A pre-commit failure (write/sync/close/rename) leaves the old
+		// .vif intact, so roll back in-memory state to match it. A
+		// NotCrashDurableError means the rename already committed the
+		// new mode to disk; rolling back would split in-memory state
+		// from the durable file, so keep the new state and propagate.
+		var ndErr *volume_info.NotCrashDurableError
+		if !errors.As(err, &ndErr) {
+			v.volumeInfo.ReadOnly = prevReadOnly
+			v.volumeInfo.ReadOnlyCanDelete = prevReadOnlyCanDelete
+		}
+		return fmt.Errorf("persist volume read-only state: %w", err)
+	}
+	return nil
 }

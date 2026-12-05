@@ -10,7 +10,10 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/bootstrap"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/engine"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle/router"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -55,8 +58,9 @@ func (s *fakeFilerStream) RecvMsg(any) error { return nil }
 type fakeFiler struct {
 	filer_pb.SeaweedFilerClient
 
-	mu   sync.Mutex
-	tree map[string][]*filer_pb.Entry
+	mu        sync.Mutex
+	tree      map[string][]*filer_pb.Entry
+	listCalls int
 }
 
 func (c *fakeFiler) LookupDirectoryEntry(_ context.Context, in *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -73,6 +77,7 @@ func (c *fakeFiler) LookupDirectoryEntry(_ context.Context, in *filer_pb.LookupD
 func (c *fakeFiler) ListEntries(ctx context.Context, in *filer_pb.ListEntriesRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[filer_pb.ListEntriesResponse], error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.listCalls++
 	src := c.tree[in.Directory]
 	// Mirror the filer: sort by name, honor StartFromFileName exclusive,
 	// cap at Limit. listAll's pagination loop depends on these.
@@ -81,7 +86,7 @@ func (c *fakeFiler) ListEntries(ctx context.Context, in *filer_pb.ListEntriesReq
 		if e == nil {
 			continue
 		}
-		if in.StartFromFileName != "" && !in.InclusiveStartFrom && e.Name <= in.StartFromFileName {
+		if in.StartFromFileName != "" && (e.Name < in.StartFromFileName || (!in.InclusiveStartFrom && e.Name == in.StartFromFileName)) {
 			continue
 		}
 		filtered = append(filtered, e)
@@ -117,7 +122,7 @@ func TestFilerListFunc_EmitsFlatFiles(t *testing.T) {
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {file("a.txt", mtime, 10), file("b.txt", mtime, 20)},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []string
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = append(got, e.Path)
@@ -135,7 +140,7 @@ func TestFilerListFunc_PropagatesTagsOnFlatFiles(t *testing.T) {
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {tagged},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got *bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = e
@@ -152,7 +157,7 @@ func TestFilerListFunc_RecursesIntoSubdirs(t *testing.T) {
 		"/buckets/bkt/logs":      {dir("2026"), file("a.log", mtime, 5)},
 		"/buckets/bkt/logs/2026": {file("b.log", mtime, 7)},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var paths []string
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		paths = append(paths, e.Path)
@@ -179,7 +184,7 @@ func TestFilerListFunc_MPUInitEmitsWithDestKey(t *testing.T) {
 			mpuDir,
 		},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []*bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = append(got, e)
@@ -212,7 +217,7 @@ func TestFilerListFunc_MPUInitWithoutDestKeyIsSkipped(t *testing.T) {
 			mpuDir,
 		},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var paths []string
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		paths = append(paths, e.Path)
@@ -254,7 +259,7 @@ func TestFilerListFunc_VersionedExpansionMarksLatestByPointer(t *testing.T) {
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "v2")},
 		"/buckets/bkt/foo" + s3_constants.VersionsFolder: versions,
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []*bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = append(got, e)
@@ -291,7 +296,7 @@ func TestFilerListFunc_VersionedExpansionStalePointerFallsBackToNewestSibling(t 
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "v_GHOST")},
 		"/buckets/bkt/foo" + s3_constants.VersionsFolder: versions,
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []*bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = append(got, e)
@@ -319,7 +324,7 @@ func TestFilerListFunc_VersionedExpansionNoPointerNewestSiblingWins(t *testing.T
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "")},
 		"/buckets/bkt/foo" + s3_constants.VersionsFolder: versions,
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []*bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = append(got, e)
@@ -349,7 +354,7 @@ func TestFilerListFunc_VersionedExpansionExplicitNullIsLatestWhenPointerMissing(
 			fileWithExt("v1", t1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
 		},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []*bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = append(got, e)
@@ -396,7 +401,7 @@ func TestFilerListFunc_VersionedExpansionExplicitNullBeatsNewerSiblingWhenPointe
 			fileWithExt("v1", tV1, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
 		},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []*bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = append(got, e)
@@ -424,7 +429,7 @@ func TestFilerListFunc_VersionsDirWithoutMarkersRecursesAsRegular(t *testing.T) 
 			file("inner.txt", mtime, 1),
 		},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var paths []string
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		paths = append(paths, e.Path)
@@ -445,7 +450,7 @@ func TestFilerListFunc_VersionedDeleteMarkerPropagates(t *testing.T) {
 		"/buckets/bkt": {versionsDir("foo"+s3_constants.VersionsFolder, "v1")},
 		"/buckets/bkt/foo" + s3_constants.VersionsFolder: versions,
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got *bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = e
@@ -456,23 +461,182 @@ func TestFilerListFunc_VersionedDeleteMarkerPropagates(t *testing.T) {
 }
 
 func TestFilerListFunc_HonorsStart(t *testing.T) {
-	// The walker's kill-resume contract: skip entries whose Path <= start.
 	mtime := time.Now()
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {file("a", mtime, 1), file("b", mtime, 1), file("c", mtime, 1)},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got []string
-	require.NoError(t, listFn(context.Background(), "bkt", "a", func(e *bootstrap.Entry) error {
+	require.NoError(t, listFn(context.Background(), "bkt", "2:a", func(e *bootstrap.Entry) error {
 		got = append(got, e.Path)
 		return nil
 	}))
 	assert.Equal(t, []string{"b", "c"}, got)
+
+	got = nil
+	require.NoError(t, listFn(context.Background(), "bkt", "a", func(e *bootstrap.Entry) error {
+		got = append(got, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{"a", "b", "c"}, got, "an unreadable position walks the whole bucket")
+}
+
+func resumeTestTree() *fakeFiler {
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	ver := func(id string, mtime time.Time) *filer_pb.Entry {
+		return fileWithExt(id, mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte(id)})
+	}
+	mpu := dir("u1")
+	mpu.Extended = map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("foo/big")}
+	vs := s3_constants.VersionsFolder
+	return &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {
+			dir(s3_constants.MultipartUploadsFolder),
+			file("alpha", t1, 1),
+			dir("foo"),
+			file("foo.txt", t1, 1),
+			fileWithExt("zeta", t2, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}),
+			versionsDir("zeta"+vs, ""),
+			file("zz", t1, 1),
+		},
+		"/buckets/bkt/" + s3_constants.MultipartUploadsFolder: {mpu},
+		"/buckets/bkt/zeta" + vs:                              {ver("z1", t1)},
+		"/buckets/bkt/foo": {
+			versionsDir("v"+vs, "v2"),
+			file("x", t1, 1),
+		},
+		"/buckets/bkt/foo/v" + vs: {ver("v1", t1), ver("v2", t2)},
+	}}
+}
+
+type listedEntry struct{ Path, VersionID, Resume string }
+
+func listFrom(t *testing.T, listFn bootstrap.ListFunc, start string) []listedEntry {
+	t.Helper()
+	var got []listedEntry
+	require.NoError(t, listFn(context.Background(), "bkt", start, func(e *bootstrap.Entry) error {
+		got = append(got, listedEntry{e.Path, e.VersionID, e.Resume})
+		return nil
+	}))
+	return got
+}
+
+func TestFilerListFunc_ResumeFollowsTraversalOrder(t *testing.T) {
+	prev := listPageSize.Load()
+	listPageSize.Store(2)
+	defer listPageSize.Store(prev)
+
+	client := resumeTestTree()
+	listFn := FilerListFunc(client, "/buckets", nil)
+	full := listFrom(t, listFn, "")
+	fullCalls := client.listCalls
+	var order []string
+	for _, e := range full {
+		order = append(order, e.Path+"@"+e.VersionID)
+	}
+	// Pass 1 groups come before pass 2 at each level, and foo's
+	// children before foo.txt; the null version is part of zeta's group.
+	require.Equal(t, []string{
+		"zeta@null", "zeta@z1",
+		".uploads/u1@",
+		"alpha@",
+		"foo/v@v2", "foo/v@v1",
+		"foo/x@",
+		"foo.txt@",
+		"zz@",
+	}, order)
+
+	for i, e := range full {
+		if e.Resume == "" {
+			continue
+		}
+		assert.Equal(t, append([]listedEntry(nil), full[i+1:]...), listFrom(t, listFn, e.Resume), "resume after %s", e.Resume)
+	}
+	assert.Equal(t, "", full[0].Resume, "only a group's last version moves the position")
+	assert.Equal(t, "1:zeta.versions", full[1].Resume)
+	assert.Equal(t, "2:foo/1:v.versions", full[5].Resume)
+
+	client.listCalls = 0
+	listFrom(t, listFn, "2:foo.txt")
+	assert.Less(t, client.listCalls, fullCalls/2, "a resume skips listing what it already finished")
 }
 
 func TestFilerListFunc_NilClient(t *testing.T) {
-	listFn := FilerListFunc(nil, "/buckets")
+	listFn := FilerListFunc(nil, "/buckets", nil)
 	require.Error(t, listFn(context.Background(), "bkt", "", func(*bootstrap.Entry) error { return nil }))
+}
+
+func snapshotForBucketRuleVersioned(t *testing.T, bucket string, days int, versioned bool) *engine.Snapshot {
+	return snapshotForBucketRules(t, bucket, versioned,
+		&s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: days})
+}
+
+func snapshotForBucketRules(t *testing.T, bucket string, versioned bool, rules ...*s3lifecycle.Rule) *engine.Snapshot {
+	t.Helper()
+	e := engine.New()
+	e.Compile([]engine.CompileInput{
+		{Bucket: bucket, Versioned: versioned, Rules: rules},
+	}, engine.CompileOptions{})
+	snap := e.Snapshot()
+	for _, a := range snap.AllActions() {
+		snap.MarkActive(a.Key)
+	}
+	return snap
+}
+
+func TestFilerListFunc_SkipsVersionsPrePassOnNonVersionedBucket(t *testing.T) {
+	// The .versions/ pre-pass costs one listing per directory. On a
+	// never-versioned bucket it can only find user folders, so the
+	// whole pass is wasted; per directory the walk should list once.
+	mtime := time.Now()
+	newFiler := func() *fakeFiler {
+		return &fakeFiler{tree: map[string][]*filer_pb.Entry{
+			"/buckets/bkt":      {dir("logs"), file("root.txt", mtime, 1)},
+			"/buckets/bkt/logs": {file("a.log", mtime, 5)},
+		}}
+	}
+
+	unversioned := newFiler()
+	listFn := FilerListFunc(unversioned, "/buckets", snapshotForBucketRuleVersioned(t, "bkt", 7, false))
+	var paths []string
+	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	sort.Strings(paths)
+	assert.Equal(t, []string{"logs/a.log", "root.txt"}, paths)
+	assert.Equal(t, 2, unversioned.listCalls, "non-versioned bucket must list each dir once")
+
+	versioned := newFiler()
+	listFn = FilerListFunc(versioned, "/buckets", snapshotForBucketRuleVersioned(t, "bkt", 7, true))
+	paths = nil
+	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	sort.Strings(paths)
+	assert.Equal(t, []string{"logs/a.log", "root.txt"}, paths)
+	assert.Equal(t, 4, versioned.listCalls, "versioned bucket still pays the .versions/ pre-pass per dir")
+}
+
+func TestFilerListFunc_VersionsNamedUserDirOnNonVersionedBucket(t *testing.T) {
+	// On a never-versioned bucket a *-suffixed .versions folder is a
+	// coincidence: real user objects inside must still surface.
+	mtime := time.Now()
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {versionsDir("user"+s3_constants.VersionsFolder, "")},
+		"/buckets/bkt/user" + s3_constants.VersionsFolder: {
+			file("inner.txt", mtime, 1),
+		},
+	}}
+	listFn := FilerListFunc(client, "/buckets", snapshotForBucketRuleVersioned(t, "bkt", 7, false))
+	var paths []string
+	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{"user" + s3_constants.VersionsFolder + "/inner.txt"}, paths)
 }
 
 func TestFilerListFunc_AttributesPropagate(t *testing.T) {
@@ -480,7 +644,7 @@ func TestFilerListFunc_AttributesPropagate(t *testing.T) {
 	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
 		"/buckets/bkt": {file("obj", mtime, 4096)},
 	}}
-	listFn := FilerListFunc(client, "/buckets")
+	listFn := FilerListFunc(client, "/buckets", nil)
 	var got *bootstrap.Entry
 	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
 		got = e
@@ -492,4 +656,155 @@ func TestFilerListFunc_AttributesPropagate(t *testing.T) {
 	assert.Equal(t, int64(1234), got.ModTime.UnixNano()-mtime.Unix()*int64(time.Second))
 	assert.Equal(t, int64(4096), got.Size)
 	assert.True(t, got.IsLatest)
+}
+
+func TestFilerListFunc_EntriesCarryListedIdentity(t *testing.T) {
+	mtime := time.Date(2026, 5, 11, 12, 0, 0, 1234, time.UTC)
+	flat := fileWithExt("flat", mtime, 4096, map[string][]byte{"k": []byte("v")})
+	flat.Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4096}}
+	latest := fileWithExt("v1", mtime, 8, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")})
+	latest.Chunks = []*filer_pb.FileChunk{{FileId: "4,02a1b2c3d4", Size: 8}}
+	older := fileWithExt("v0", mtime.Add(-time.Minute), 9, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v0")})
+	older.Chunks = []*filer_pb.FileChunk{{FileId: "5,03a1b2c3d4", Size: 9}}
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {flat, versionsDir("foo"+s3_constants.VersionsFolder, "v1")},
+		"/buckets/bkt/foo" + s3_constants.VersionsFolder: {latest, older},
+	}}
+	listFn := FilerListFunc(client, "/buckets", nil)
+	byKey := map[string]*bootstrap.Entry{}
+	require.NoError(t, listFn(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		byKey[e.Path+"@"+e.VersionID] = e
+		return nil
+	}))
+	require.Len(t, byKey, 3)
+	assert.Equal(t, router.BuildIdentityFromEntry(flat), byKey["flat@"].Identity)
+	assert.Equal(t, "3,01637037d6", byKey["flat@"].Identity.HeadFid)
+	assert.Equal(t, router.BuildIdentityFromEntry(latest), byKey["foo@v1"].Identity)
+	assert.Equal(t, "4,02a1b2c3d4", byKey["foo@v1"].Identity.HeadFid)
+	assert.Equal(t, router.BuildIdentityFromEntry(older), byKey["foo@v0"].Identity)
+	assert.Equal(t, "5,03a1b2c3d4", byKey["foo@v0"].Identity.HeadFid)
+}
+
+func TestDirInRuleScope(t *testing.T) {
+	cases := []struct {
+		prefixes []string
+		key      string
+		want     bool
+	}{
+		{nil, "any", true},                   // nil view: no constraint
+		{[]string{""}, "any", true},          // "" prefix matches all
+		{[]string{"logs/"}, "logs", true},    // dir holds the prefix
+		{[]string{"logs"}, "logs", true},     // exact
+		{[]string{"logs"}, "logs2", true},    // "logs" can match "logs2/x"
+		{[]string{"logs/"}, "logs2", false},  // "logs2/x" can't match "logs/"
+		{[]string{"tmp/deep/"}, "tmp", true}, // prefix descends into dir
+		{[]string{"tmp/deep/"}, "tmp/deep", true},
+		{[]string{"tmp/deep/"}, "tmp/dee", false},
+		{[]string{"tmp/deep/"}, "tmp/shallow", false},
+		{[]string{"a/", "b/"}, "b", true},
+		{[]string{"a/", "b/"}, "c", false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, dirInRuleScope(tc.prefixes, tc.key), "prefixes=%v key=%q", tc.prefixes, tc.key)
+	}
+}
+
+func TestFilerListFunc_PrunesDirsOutsideRulePrefixes(t *testing.T) {
+	// Dirs no active rule prefix can reach are never listed. Files are
+	// always emitted (prefix matching is walkEntry's job, downstream).
+	mtime := time.Now()
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {
+			dir("logs"), dir("tmp"), dir("other"), file("root.txt", mtime, 1),
+		},
+		"/buckets/bkt/logs":     {file("a.log", mtime, 1)},
+		"/buckets/bkt/tmp":      {dir("deep"), dir("shallow")},
+		"/buckets/bkt/tmp/deep": {file("d.txt", mtime, 1)},
+		"/buckets/bkt/other":    {file("o.txt", mtime, 1)},
+	}}
+	view := snapshotForBucketRules(t, "bkt", false,
+		&s3lifecycle.Rule{ID: "r1", Status: s3lifecycle.StatusEnabled, Prefix: "logs/", ExpirationDays: 1},
+		&s3lifecycle.Rule{ID: "r2", Status: s3lifecycle.StatusEnabled, Prefix: "tmp/deep/", ExpirationDays: 1},
+	)
+	var paths []string
+	require.NoError(t, FilerListFunc(client, "/buckets", view)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	sort.Strings(paths)
+	assert.Equal(t, []string{"logs/a.log", "root.txt", "tmp/deep/d.txt"}, paths)
+	assert.Equal(t, 4, client.listCalls, "bkt+logs+tmp+tmp/deep listed; other and tmp/shallow pruned")
+}
+
+func TestFilerListFunc_NoActiveActionsSkipsWalk(t *testing.T) {
+	// Every action inactive (e.g. bootstrap never completed): MatchPath
+	// could match nothing, so the whole bucket listing is wasted work.
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {file("a", time.Now(), 1)},
+	}}
+	e := engine.New()
+	e.Compile([]engine.CompileInput{{Bucket: "bkt", Rules: []*s3lifecycle.Rule{
+		{ID: "r", Status: s3lifecycle.StatusEnabled, ExpirationDays: 1},
+	}}}, engine.CompileOptions{})
+	var paths []string
+	require.NoError(t, FilerListFunc(client, "/buckets", e.Snapshot())(context.Background(), "bkt", "", func(en *bootstrap.Entry) error {
+		paths = append(paths, en.Path)
+		return nil
+	}))
+	assert.Empty(t, paths)
+	assert.Equal(t, 0, client.listCalls)
+}
+
+func TestFilerListFunc_UploadsDirExemptFromPruning(t *testing.T) {
+	// AbortMPU rules match DestKey (the user's key), never
+	// ".uploads/<id>", so the uploads container stays in scope even
+	// when all rule prefixes point elsewhere.
+	mtime := time.Now()
+	mpuDir := dir("up-1")
+	mpuDir.Extended = map[string][]byte{
+		s3_constants.ExtMultipartObjectKey: []byte("logs/big.bin"),
+	}
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {dir(s3_constants.MultipartUploadsFolder), dir("other")},
+		"/buckets/bkt/" + s3_constants.MultipartUploadsFolder: {mpuDir},
+		"/buckets/bkt/other": {file("o.txt", mtime, 1)},
+	}}
+	view := snapshotForBucketRules(t, "bkt", false,
+		&s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, Prefix: "logs/", AbortMPUDaysAfterInitiation: 3})
+	var paths []string
+	require.NoError(t, FilerListFunc(client, "/buckets", view)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{s3_constants.MultipartUploadsFolder + "/up-1"}, paths)
+}
+
+func TestFilerListFunc_PrunesVersionsDirsOutsidePrefixes(t *testing.T) {
+	// Versioned bucket: stray.versions is out of scope for prefix
+	// "data/" — its logical key "stray" can't match — so it is never
+	// listed. data.versions still expands to logical "data".
+	mtime := time.Now()
+	client := &fakeFiler{tree: map[string][]*filer_pb.Entry{
+		"/buckets/bkt": {
+			versionsDir("data"+s3_constants.VersionsFolder, "v1"),
+			versionsDir("stray"+s3_constants.VersionsFolder, "v1"),
+			dir("other"),
+		},
+		"/buckets/bkt/data" + s3_constants.VersionsFolder: {
+			fileWithExt("v1", mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+		},
+		"/buckets/bkt/stray" + s3_constants.VersionsFolder: {
+			fileWithExt("v1", mtime, 1, map[string][]byte{s3_constants.ExtVersionIdKey: []byte("v1")}),
+		},
+		"/buckets/bkt/other": {file("x.txt", mtime, 1)},
+	}}
+	view := snapshotForBucketRules(t, "bkt", true,
+		&s3lifecycle.Rule{ID: "r", Status: s3lifecycle.StatusEnabled, Prefix: "data", ExpirationDays: 1})
+	var paths []string
+	require.NoError(t, FilerListFunc(client, "/buckets", view)(context.Background(), "bkt", "", func(e *bootstrap.Entry) error {
+		paths = append(paths, e.Path)
+		return nil
+	}))
+	assert.Equal(t, []string{"data"}, paths)
+	assert.Equal(t, 3, client.listCalls, "bkt twice + data.versions; stray.versions and other pruned")
 }

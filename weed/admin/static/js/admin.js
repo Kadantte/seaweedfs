@@ -129,21 +129,6 @@ function setupSubmenuBehavior() {
         }
     }
 
-    // If we're on an object store page, expand the object store submenu
-    if (currentPathStartsWith('/object-store/')) {
-        const objectStoreSubmenu = document.getElementById('objectStoreSubmenu');
-        if (objectStoreSubmenu) {
-            objectStoreSubmenu.classList.add('show');
-
-            // Update the parent toggle button state
-            const toggleButton = document.querySelector('[data-bs-target="#objectStoreSubmenu"]');
-            if (toggleButton) {
-                toggleButton.classList.remove('collapsed');
-                toggleButton.setAttribute('aria-expanded', 'true');
-            }
-        }
-    }
-
     // Prevent submenu from collapsing when clicking on submenu items
     const clusterSubmenuLinks = document.querySelectorAll('#clusterSubmenu .nav-link');
     clusterSubmenuLinks.forEach(function (link) {
@@ -152,61 +137,6 @@ function setupSubmenuBehavior() {
             e.stopPropagation();
         });
     });
-
-    const objectStoreSubmenuLinks = document.querySelectorAll('#objectStoreSubmenu .nav-link');
-    objectStoreSubmenuLinks.forEach(function (link) {
-        link.addEventListener('click', function (e) {
-            // Don't prevent the navigation, just stop the collapse behavior
-            e.stopPropagation();
-        });
-    });
-
-    // Handle the main cluster toggle
-    const clusterToggle = document.querySelector('[data-bs-target="#clusterSubmenu"]');
-    if (clusterToggle) {
-        clusterToggle.addEventListener('click', function (e) {
-            e.preventDefault();
-
-            const submenu = document.getElementById('clusterSubmenu');
-            const isExpanded = submenu.classList.contains('show');
-
-            if (isExpanded) {
-                // Collapse
-                submenu.classList.remove('show');
-                this.classList.add('collapsed');
-                this.setAttribute('aria-expanded', 'false');
-            } else {
-                // Expand
-                submenu.classList.add('show');
-                this.classList.remove('collapsed');
-                this.setAttribute('aria-expanded', 'true');
-            }
-        });
-    }
-
-    // Handle the main object store toggle
-    const objectStoreToggle = document.querySelector('[data-bs-target="#objectStoreSubmenu"]');
-    if (objectStoreToggle) {
-        objectStoreToggle.addEventListener('click', function (e) {
-            e.preventDefault();
-
-            const submenu = document.getElementById('objectStoreSubmenu');
-            const isExpanded = submenu.classList.contains('show');
-
-            if (isExpanded) {
-                // Collapse
-                submenu.classList.remove('show');
-                this.classList.add('collapsed');
-                this.setAttribute('aria-expanded', 'false');
-            } else {
-                // Expand
-                submenu.classList.add('show');
-                this.classList.remove('collapsed');
-                this.setAttribute('aria-expanded', 'true');
-            }
-        });
-    }
-
 }
 
 // Mobile sidebar toggle and backdrop behavior
@@ -279,7 +209,7 @@ function showErrorMessage(message) {
     toast.innerHTML = `
         <div class="d-flex">
             <div class="toast-body">
-                <i class="fas fa-exclamation-triangle me-2"></i>
+                <i class="bi bi-exclamation-triangle me-2"></i>
                 ${message}
             </div>
             <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
@@ -319,7 +249,7 @@ function showSuccessMessage(message) {
     toast.innerHTML = `
         <div class="d-flex">
             <div class="toast-body">
-                <i class="fas fa-check-circle me-2"></i>
+                <i class="bi bi-check-circle me-2"></i>
                 ${message}
             </div>
             <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
@@ -396,11 +326,7 @@ window.Dashboard = {
 // Initialize event handlers
 function initializeEventHandlers() {
     // S3 Bucket Management
-    const createBucketForm = document.getElementById('createBucketForm');
-    if (createBucketForm) {
-        createBucketForm.addEventListener('submit', handleCreateBucket);
-    }
-
+   
     // Delete bucket buttons
     document.addEventListener('click', function (e) {
         if (e.target.closest('.delete-bucket-btn')) {
@@ -575,52 +501,6 @@ async function deleteBucket() {
 // Refresh buckets list
 function refreshBuckets() {
     location.reload();
-}
-
-// Export bucket list
-function exportBucketList() {
-    // Get table data
-    const table = document.getElementById('bucketsTable');
-    if (!table) return;
-
-    const rows = Array.from(table.querySelectorAll('tbody tr'));
-    const data = rows.map(row => {
-        const cells = row.querySelectorAll('td');
-        if (cells.length < 5) return null; // Skip empty state row
-
-        return {
-            name: cells[0].textContent.trim(),
-            owner: cells[1].textContent.trim(),
-            created: cells[2].textContent.trim(),
-            logicalSize: cells[3].textContent.trim(),
-            physicalSize: cells[4].textContent.trim(),
-            quota: cells[5].textContent.trim()
-        };
-    }).filter(item => item !== null);
-
-    // Convert to CSV
-    const csv = [
-        ['Name', 'Owner', 'Created', 'Logical Size', 'Physical Size', 'Quota'].join(','),
-        ...data.map(row => [
-            row.name,
-            row.owner,
-            row.created,
-            row.logicalSize,
-            row.physicalSize,
-            row.quota
-        ].join(','))
-    ].join('\n');
-
-    // Download CSV
-    const blob = new Blob([csv], { type: 'text/csv' });
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `seaweedfs-buckets-${new Date().toISOString().split('T')[0]}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.URL.revokeObjectURL(url);
 }
 
 // showAlert is provided by modal-alerts.js with signature: showAlert(message, type)
@@ -875,19 +755,18 @@ function exportUsers() {
         return;
     }
 
-    let csvContent = 'Username,Email,Access Key,Status,Created,Last Login\n';
+    let csvContent = 'Username,Email,Access Key\n';
 
     rows.forEach(row => {
         const cells = row.querySelectorAll('td');
-        if (cells.length >= 6) {
-            const username = cells[0].textContent.trim();
+        if (cells.length >= 3) {
+            const username = (cells[0].querySelector('strong') || cells[0]).textContent.trim();
             const email = cells[1].textContent.trim();
             const accessKey = cells[2].textContent.trim();
-            const status = cells[3].textContent.trim();
-            const created = cells[4].textContent.trim();
-            const lastLogin = cells[5].textContent.trim();
 
-            csvContent += `"${username}","${email}","${accessKey}","${status}","${created}","${lastLogin}"\n`;
+            csvContent += [username, email, accessKey]
+                .map(value => `"${value.replace(/"/g, '""')}"`)
+                .join(',') + '\n';
         }
     });
 
@@ -977,7 +856,7 @@ function updateDeleteSelectedButton() {
     if (deleteBtn) {
         if (checkboxes.length > 0) {
             deleteBtn.style.display = 'inline-block';
-            deleteBtn.innerHTML = `<i class="fas fa-trash me-1"></i>Delete Selected (${checkboxes.length})`;
+            deleteBtn.innerHTML = `<i class="bi bi-trash me-1"></i>Delete Selected (${checkboxes.length})`;
         } else {
             deleteBtn.style.display = 'none';
         }
@@ -1044,7 +923,7 @@ async function deleteSelectedFiles(filePaths) {
     const deleteBtn = document.getElementById('deleteSelectedBtn');
     const originalText = deleteBtn.innerHTML;
     deleteBtn.disabled = true;
-    deleteBtn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>Deleting...';
+    deleteBtn.innerHTML = '<i class="bi bi-arrow-repeat icon-spin me-1"></i>Deleting...';
 
     try {
         const response = await fetch(basePath('/api/files/delete-multiple'), {
@@ -1132,7 +1011,7 @@ async function submitCreateFolder() {
     const submitButton = document.querySelector('#createFolderModal .btn-primary');
     const originalText = submitButton.innerHTML;
     submitButton.disabled = true;
-    submitButton.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>Creating...';
+    submitButton.innerHTML = '<i class="bi bi-arrow-repeat icon-spin me-1"></i>Creating...';
 
     try {
         const response = await fetch(basePath('/api/files/create-folder'), {
@@ -1171,33 +1050,138 @@ async function submitCreateFolder() {
     }
 }
 
+// Files dropped on the listing, each with its path under the current directory;
+// null when the modal's inputs hold the selection.
+let droppedUploadFiles = null;
+// Bumped by every drop and picker change, so a slow folder read cannot replace a newer selection.
+let uploadSelection = 0;
+
+function selectedUploadFiles() {
+    if (droppedUploadFiles) {
+        return droppedUploadFiles;
+    }
+    const selected = [];
+    ['fileInput', 'folderInput'].forEach(id => {
+        const input = document.getElementById(id);
+        Array.from((input && input.files) || []).forEach(file => {
+            selected.push({ file, path: file.webkitRelativePath || file.name });
+        });
+    });
+    return selected;
+}
+
+// Lists the dropped files, walking into dropped folders and stopping once
+// isCurrent turns false. The entries must be taken before the first await,
+// while the drop event still exposes them.
+async function collectDroppedFiles(dataTransfer, isCurrent) {
+    const entries = Array.from(dataTransfer.items || [])
+        .map(item => item.webkitGetAsEntry && item.webkitGetAsEntry())
+        .filter(Boolean);
+    if (entries.length === 0) {
+        return Array.from(dataTransfer.files).map(file => ({ file, path: file.name }));
+    }
+    const collected = [];
+    async function walk(entry) {
+        if (!isCurrent()) {
+            return;
+        }
+        if (entry.isFile) {
+            const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+            collected.push({ file, path: entry.fullPath.replace(/^\/+/, '') });
+            return;
+        }
+        const reader = entry.createReader();
+        while (isCurrent()) {
+            const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+            if (batch.length === 0) {
+                return;
+            }
+            for (const child of batch) {
+                await walk(child);
+            }
+        }
+    }
+    for (const entry of entries) {
+        await walk(entry);
+    }
+    return collected;
+}
+
+// Go's multipart parser rejects a form of more than 1000 parts, so a large
+// selection goes out in several requests.
+const uploadBatchSize = 500;
+// Longer file lists show this many rows and a count of the rest.
+const uploadListLimit = 200;
+// Set once files are uploaded while the modal stays open, so closing it reloads the listing.
+let uploadChangedListing = false;
+// The batch in flight, aborted when the modal closes.
+let activeUploadRequest = null;
+
+function postUploadBatch(batch, currentPath, onProgress) {
+    const formData = new FormData();
+    batch.forEach(item => {
+        formData.append('files', item.file);
+    });
+    if (batch.some(item => item.path !== item.file.name)) {
+        formData.append('relativePaths', JSON.stringify(batch.map(item => item.path)));
+    }
+    formData.append('path', currentPath);
+
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.upload.addEventListener('progress', function (e) {
+            if (e.lengthComputable) {
+                onProgress(e.loaded / e.total);
+            }
+        });
+        xhr.addEventListener('load', function () {
+            let response = null;
+            try {
+                response = JSON.parse(xhr.responseText);
+            } catch (e) {
+                // reported below
+            }
+            // Per-file failures come back with counts, even when all of them failed.
+            if (response && typeof response.uploaded === 'number') {
+                resolve(response);
+                return;
+            }
+            if (xhr.status === 200) {
+                reject(new Error('Upload completed but response format was unexpected'));
+                return;
+            }
+            const errorMessage = (response && (response.error || response.message)) || `Server returned status ${xhr.status}`;
+            reject(new Error(`Failed to upload files: ${errorMessage}`));
+        });
+        xhr.addEventListener('error', function () {
+            reject(new Error('Failed to upload files. Please check your connection and try again.'));
+        });
+        xhr.addEventListener('abort', function () {
+            reject(new Error('File upload was cancelled.'));
+        });
+        xhr.open('POST', basePath('/api/files/upload'));
+        activeUploadRequest = xhr;
+        xhr.send(formData);
+    });
+}
+
 // Submit upload file form
 async function submitUploadFile() {
-    const fileInput = document.getElementById('fileInput');
     const currentPath = document.getElementById('uploadPath').value;
+    const selected = selectedUploadFiles();
 
-    if (!fileInput.files || fileInput.files.length === 0) {
-        showErrorMessage('Please select at least one file to upload');
+    if (selected.length === 0) {
+        showErrorMessage('Please select at least one file or folder to upload');
         return;
     }
 
-    const files = Array.from(fileInput.files);
-    const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+    const totalSize = selected.reduce((sum, item) => sum + item.file.size, 0);
 
-    // Validate total file size (limit to 500MB for admin interface)
-    const maxSize = 500 * 1024 * 1024; // 500MB total
-    if (totalSize > maxSize) {
-        showErrorMessage('Total file size exceeds 500MB limit. Please select fewer or smaller files.');
+    const maxSize = Number(document.getElementById('uploadFileForm').dataset.maxSize) || 0;
+    if (maxSize > 0 && totalSize > maxSize) {
+        showErrorMessage(`Total file size exceeds the ${formatBytes(maxSize)} limit. Please select fewer or smaller files.`);
         return;
     }
-
-    // Individual file size validation removed - no limit per file
-
-    const formData = new FormData();
-    files.forEach(file => {
-        formData.append('files', file);
-    });
-    formData.append('path', currentPath);
 
     // Show progress bar and disable button
     const progressContainer = document.getElementById('uploadProgress');
@@ -1206,100 +1190,71 @@ async function submitUploadFile() {
     const submitButton = document.querySelector('#uploadFileModal .btn-primary');
     const originalText = submitButton.innerHTML;
 
+    const showProgress = percentComplete => {
+        progressBar.style.width = percentComplete + '%';
+        progressBar.setAttribute('aria-valuenow', percentComplete);
+        progressBar.textContent = percentComplete + '%';
+        uploadStatus.textContent = `Uploading ${selected.length} file(s)... ${percentComplete}%`;
+    };
+
     progressContainer.style.display = 'block';
-    progressBar.style.width = '0%';
-    progressBar.setAttribute('aria-valuenow', '0');
-    progressBar.textContent = '0%';
-    uploadStatus.textContent = `Uploading ${files.length} file(s)...`;
+    showProgress(0);
+    uploadStatus.textContent = `Uploading ${selected.length} file(s)...`;
     submitButton.disabled = true;
-    submitButton.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>Uploading...';
+    submitButton.innerHTML = '<i class="bi bi-arrow-repeat icon-spin me-1"></i>Uploading...';
 
+    const result = { uploaded: 0, failed: 0, errors: [] };
+    let failure = '';
     try {
-        const xhr = new XMLHttpRequest();
-
-        // Handle progress
-        xhr.upload.addEventListener('progress', function (e) {
-            if (e.lengthComputable) {
-                const percentComplete = Math.round((e.loaded / e.total) * 100);
-                progressBar.style.width = percentComplete + '%';
-                progressBar.setAttribute('aria-valuenow', percentComplete);
-                progressBar.textContent = percentComplete + '%';
-                uploadStatus.textContent = `Uploading ${files.length} file(s)... ${percentComplete}%`;
+        let sentSize = 0;
+        for (let start = 0; start < selected.length; start += uploadBatchSize) {
+            const batch = selected.slice(start, start + uploadBatchSize);
+            const batchSize = batch.reduce((sum, item) => sum + item.file.size, 0);
+            const response = await postUploadBatch(batch, currentPath, fraction => {
+                const done = totalSize > 0
+                    ? (sentSize + fraction * batchSize) / totalSize
+                    : (start + fraction * batch.length) / selected.length;
+                showProgress(Math.round(done * 100));
+            });
+            sentSize += batchSize;
+            result.uploaded += response.uploaded;
+            result.failed += response.failed;
+            result.errors.push(...(response.errors || []));
+            if (response.uploaded > 0) {
+                uploadChangedListing = true;
             }
-        });
-
-        // Handle completion
-        xhr.addEventListener('load', function () {
-            if (xhr.status === 200) {
-                try {
-                    const response = JSON.parse(xhr.responseText);
-
-                    if (response.uploaded > 0) {
-                        if (response.failed === 0) {
-                            showSuccessMessage(`Successfully uploaded ${response.uploaded} file(s)`);
-                        } else {
-                            showSuccessMessage(response.message);
-                            // Show details of failed uploads
-                            if (response.errors && response.errors.length > 0) {
-                                console.warn('Upload errors:', response.errors);
-                            }
-                        }
-
-                        // Hide modal and refresh page
-                        const modal = bootstrap.Modal.getInstance(document.getElementById('uploadFileModal'));
-                        modal.hide();
-                        setTimeout(() => {
-                            window.location.reload();
-                        }, 1000);
-                    } else {
-                        let errorMessage = response.message || 'All file uploads failed';
-                        if (response.errors && response.errors.length > 0) {
-                            errorMessage += ': ' + response.errors.join(', ');
-                        }
-                        showErrorMessage(errorMessage);
-                    }
-                } catch (e) {
-                    showErrorMessage('Upload completed but response format was unexpected');
-                }
-                progressContainer.style.display = 'none';
-            } else {
-                let errorMessage = 'Unknown error';
-                try {
-                    const error = JSON.parse(xhr.responseText);
-                    errorMessage = error.error || error.message || errorMessage;
-                } catch (e) {
-                    errorMessage = `Server returned status ${xhr.status}`;
-                }
-                showErrorMessage(`Failed to upload files: ${errorMessage}`);
-                progressContainer.style.display = 'none';
-            }
-        });
-
-        // Handle errors
-        xhr.addEventListener('error', function () {
-            showErrorMessage('Failed to upload files. Please check your connection and try again.');
-            progressContainer.style.display = 'none';
-        });
-
-        // Handle abort
-        xhr.addEventListener('abort', function () {
-            showErrorMessage('File upload was cancelled.');
-            progressContainer.style.display = 'none';
-        });
-
-        // Send request
-        xhr.open('POST', basePath('/api/files/upload'));
-        xhr.send(formData);
-
+        }
     } catch (error) {
         console.error('Upload error:', error);
-        showErrorMessage('Failed to upload files. Please try again.');
-        progressContainer.style.display = 'none';
-    } finally {
-        // Re-enable the button
-        submitButton.disabled = false;
-        submitButton.innerHTML = originalText;
+        uploadChangedListing = true;
+        failure = error.message || 'Failed to upload files. Please try again.';
+        if (result.uploaded > 0) {
+            failure += ` (${result.uploaded} file(s) were uploaded before this)`;
+        }
     }
+    activeUploadRequest = null;
+
+    submitButton.disabled = false;
+    submitButton.innerHTML = originalText;
+
+    if (!failure && result.failed === 0) {
+        uploadChangedListing = false;
+        progressContainer.style.display = 'none';
+        showSuccessMessage(`Successfully uploaded ${result.uploaded} file(s)`);
+        bootstrap.Modal.getInstance(document.getElementById('uploadFileModal')).hide();
+        setTimeout(() => {
+            window.location.reload();
+        }, 1000);
+        return;
+    }
+
+    if (!failure) {
+        failure = result.uploaded === 0 ? 'All file uploads failed' : `Uploaded ${result.uploaded} file(s), ${result.failed} failed`;
+    }
+    showErrorMessage(escapeHtml(failure));
+    uploadStatus.innerHTML = `<div class="text-danger">${escapeHtml(failure)}</div>` +
+        result.errors.slice(0, uploadListLimit).map(error => `<div class="text-break">${escapeHtml(error)}</div>`).join('') +
+        (result.errors.length > uploadListLimit ? `<div>and ${result.errors.length - uploadListLimit} more</div>` : '');
 }
 
 // Export file list to CSV
@@ -1435,12 +1390,16 @@ function setupFileManagerEventHandlers() {
     }
 
     // Handle file selection change to show preview
-    const fileInput = document.getElementById('fileInput');
-    if (fileInput) {
-        fileInput.addEventListener('change', function (e) {
-            updateFileListPreview();
-        });
-    }
+    ['fileInput', 'folderInput'].forEach(id => {
+        const input = document.getElementById(id);
+        if (input) {
+            input.addEventListener('change', function (e) {
+                uploadSelection++;
+                droppedUploadFiles = null;
+                updateFileListPreview();
+            });
+        }
+    });
 
     // Setup checkbox event listeners for file selection
     const checkboxes = document.querySelectorAll('.file-checkbox');
@@ -1465,10 +1424,20 @@ function setupFileManagerEventHandlers() {
     const uploadFileModal = document.getElementById('uploadFileModal');
     if (uploadFileModal) {
         uploadFileModal.addEventListener('hidden.bs.modal', function () {
+            const cancelled = activeUploadRequest;
+            if (cancelled) {
+                cancelled.abort();
+            }
+            if (cancelled || uploadChangedListing) {
+                window.location.reload();
+                return;
+            }
             const fileInput = document.getElementById('fileInput');
             const progressContainer = document.getElementById('uploadProgress');
             const fileListPreview = document.getElementById('fileListPreview');
             fileInput.value = '';
+            document.getElementById('folderInput').value = '';
+            droppedUploadFiles = null;
             progressContainer.style.display = 'none';
             fileListPreview.style.display = 'none';
         });
@@ -1513,7 +1482,7 @@ function setupDragAndDrop() {
             overlay.className = 'drag-overlay';
             overlay.innerHTML = `
                 <div class="text-center p-5">
-                    <i class="fas fa-cloud-upload-alt fa-3x text-primary mb-3"></i>
+                    <i class="bi bi-cloud-upload icon-3x text-primary mb-3"></i>
                     <h5>Drop files here to upload</h5>
                     <p class="text-muted">Release to upload files to this directory</p>
                 </div>
@@ -1545,43 +1514,42 @@ function setupDragAndDrop() {
         }
     }
 
-    function handleDrop(e) {
-        const dt = e.dataTransfer;
-        const files = dt.files;
-
-        if (files.length > 0) {
-            // Open upload modal and set files
-            const fileInput = document.getElementById('fileInput');
-            if (fileInput) {
-                // Create a new FileList-like object
-                const fileArray = Array.from(files);
-
-                // Set files to input (this is a bit tricky with file inputs)
-                const dataTransfer = new DataTransfer();
-                fileArray.forEach(file => dataTransfer.items.add(file));
-                fileInput.files = dataTransfer.files;
-
-                // Update preview and show modal
-                updateFileListPreview();
-                const modal = new bootstrap.Modal(uploadModal);
-                modal.show();
+    async function handleDrop(e) {
+        const selection = ++uploadSelection;
+        let dropped;
+        try {
+            dropped = await collectDroppedFiles(e.dataTransfer, () => selection === uploadSelection);
+        } catch (error) {
+            console.error('Drop error:', error);
+            if (selection === uploadSelection) {
+                showErrorMessage('Failed to read the dropped files.');
             }
+            return;
         }
+        if (selection !== uploadSelection || dropped.length === 0) {
+            return;
+        }
+        document.getElementById('fileInput').value = '';
+        document.getElementById('folderInput').value = '';
+        droppedUploadFiles = dropped;
+        updateFileListPreview();
+        const modal = new bootstrap.Modal(uploadModal);
+        modal.show();
     }
 }
 
 // Update file list preview when files are selected
 function updateFileListPreview() {
-    const fileInput = document.getElementById('fileInput');
     const fileListPreview = document.getElementById('fileListPreview');
     const selectedFilesList = document.getElementById('selectedFilesList');
+    const selected = selectedUploadFiles();
 
-    if (!fileInput.files || fileInput.files.length === 0) {
+    if (selected.length === 0) {
         fileListPreview.style.display = 'none';
         return;
     }
 
-    const files = Array.from(fileInput.files);
+    const files = selected.map(item => item.file);
     const totalSize = files.reduce((sum, file) => sum + file.size, 0);
 
     let html = `<div class="d-flex justify-content-between align-items-center mb-2">
@@ -1589,16 +1557,19 @@ function updateFileListPreview() {
         <small class="text-muted">Total: ${formatBytes(totalSize)}</small>
     </div>`;
 
-    files.forEach((file, index) => {
+    selected.slice(0, uploadListLimit).forEach(({ file, path }, index) => {
         const fileIcon = getFileIconByName(file.name);
         html += `<div class="d-flex justify-content-between align-items-center py-1 ${index > 0 ? 'border-top' : ''}">
             <div class="d-flex align-items-center">
-                <i class="fas ${fileIcon} me-2 text-muted"></i>
-                <span class="text-truncate" style="max-width: 200px;" title="${file.name}">${file.name}</span>
+                <i class="bi ${fileIcon} me-2 text-muted"></i>
+                <span class="text-truncate" style="max-width: 400px;" title="${escapeHtmlForAttribute(path)}">${escapeHtml(path)}</span>
             </div>
             <small class="text-muted">${formatBytes(file.size)}</small>
         </div>`;
     });
+    if (selected.length > uploadListLimit) {
+        html += `<div class="border-top py-1 small text-muted">and ${selected.length - uploadListLimit} more</div>`;
+    }
 
     selectedFilesList.innerHTML = html;
     fileListPreview.style.display = 'block';
@@ -1615,47 +1586,47 @@ function getFileIconByName(fileName) {
         case 'gif':
         case 'bmp':
         case 'svg':
-            return 'fa-image';
+            return 'bi-image';
         case 'mp4':
         case 'avi':
         case 'mov':
         case 'wmv':
         case 'flv':
-            return 'fa-video';
+            return 'bi-camera-video';
         case 'mp3':
         case 'wav':
         case 'flac':
         case 'aac':
-            return 'fa-music';
+            return 'bi-music-note';
         case 'pdf':
-            return 'fa-file-pdf';
+            return 'bi-file-earmark-pdf';
         case 'doc':
         case 'docx':
-            return 'fa-file-word';
+            return 'bi-file-earmark-word';
         case 'xls':
         case 'xlsx':
-            return 'fa-file-excel';
+            return 'bi-file-earmark-excel';
         case 'ppt':
         case 'pptx':
-            return 'fa-file-powerpoint';
+            return 'bi-file-earmark-slides';
         case 'txt':
         case 'md':
-            return 'fa-file-text';
+            return 'bi-file-earmark-text';
         case 'zip':
         case 'rar':
         case '7z':
         case 'tar':
         case 'gz':
-            return 'fa-file-archive';
+            return 'bi-file-earmark-zip';
         case 'js':
         case 'ts':
         case 'html':
         case 'css':
         case 'json':
         case 'xml':
-            return 'fa-file-code';
+            return 'bi-file-earmark-code';
         default:
-            return 'fa-file';
+            return 'bi-file-earmark';
     }
 }
 
@@ -1765,7 +1736,7 @@ function showFileViewer(data) {
                 <div class="modal-content">
                     <div class="modal-header">
                         <h5 class="modal-title" id="fileViewerModalLabel">
-                            <i class="fas fa-eye me-2"></i>File Viewer: ${file.name}
+                            <i class="bi bi-eye me-2"></i>File Viewer: ${file.name}
                         </h5>
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
@@ -1774,7 +1745,7 @@ function showFileViewer(data) {
                     </div>
                     <div class="modal-footer">
                         <button type="button" class="btn btn-primary" onclick="downloadFile('${file.full_path}')">
-                            <i class="fas fa-download me-1"></i>Download
+                            <i class="bi bi-download me-1"></i>Download
                         </button>
                         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
                     </div>
@@ -1816,7 +1787,7 @@ function createFileViewerContent(file, content) {
         return `
             <div class="mb-3">
                 <small class="text-muted">
-                    <i class="fas fa-info-circle me-1"></i>
+                    <i class="bi bi-info-circle me-1"></i>
                     Size: ${formatBytes(file.size)} | Type: ${file.mime}
                 </small>
             </div>
@@ -1838,7 +1809,7 @@ function createFileViewerContent(file, content) {
 function createNonViewableContent(reason) {
     return `
         <div class="text-center py-5">
-            <i class="fas fa-file fa-3x text-muted mb-3"></i>
+            <i class="bi bi-file-earmark icon-3x text-muted mb-3"></i>
             <h5 class="text-muted">Cannot preview file</h5>
             <p class="text-muted">${reason}</p>
         </div>
@@ -1916,7 +1887,7 @@ function showPropertiesModal(properties) {
                 <div class="modal-content">
                     <div class="modal-header">
                         <h5 class="modal-title" id="propertiesModalLabel">
-                            <i class="fas fa-info me-2"></i>Properties: ${properties.name}
+                            <i class="bi bi-info me-2"></i>Properties: ${properties.name}
                         </h5>
                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                     </div>
@@ -1955,7 +1926,7 @@ function createPropertiesContent(properties) {
     let html = `
         <div class="row">
             <div class="col-md-6">
-                <h6 class="text-primary"><i class="fas fa-file me-1"></i>Basic Information</h6>
+                <h6 class="text-primary"><i class="bi bi-file-earmark me-1"></i>Basic Information</h6>
                 <table class="table table-sm">
                     <tr><td><strong>Name:</strong></td><td>${properties.name}</td></tr>
                     <tr><td><strong>Full Path:</strong></td><td><code>${properties.full_path}</code></td></tr>
@@ -1973,7 +1944,7 @@ function createPropertiesContent(properties) {
                 </table>
             </div>
             <div class="col-md-6">
-                <h6 class="text-primary"><i class="fas fa-clock me-1"></i>Timestamps</h6>
+                <h6 class="text-primary"><i class="bi bi-clock me-1"></i>Timestamps</h6>
                 <table class="table table-sm">
     `;
 
@@ -1987,7 +1958,7 @@ function createPropertiesContent(properties) {
     html += `
                 </table>
                 
-                <h6 class="text-primary"><i class="fas fa-shield-alt me-1"></i>Permissions</h6>
+                <h6 class="text-primary"><i class="bi bi-shield me-1"></i>Permissions</h6>
                 <table class="table table-sm">
                     <tr><td><strong>Mode:</strong></td><td><code>${properties.file_mode_formatted || properties.file_mode}</code></td></tr>
                     <tr><td><strong>UID:</strong></td><td>${properties.uid || 'N/A'}</td></tr>
@@ -2002,7 +1973,7 @@ function createPropertiesContent(properties) {
         html += `
             <div class="row mt-3">
                 <div class="col-12">
-                    <h6 class="text-primary"><i class="fas fa-hourglass-half me-1"></i>TTL (Time To Live)</h6>
+                    <h6 class="text-primary"><i class="bi bi-hourglass-split me-1"></i>TTL (Time To Live)</h6>
                     <table class="table table-sm">
                         <tr><td><strong>TTL:</strong></td><td>${properties.ttl_formatted || properties.ttl_seconds + ' seconds'}</td></tr>
                     </table>
@@ -2016,7 +1987,7 @@ function createPropertiesContent(properties) {
         html += `
             <div class="row mt-3">
                 <div class="col-12">
-                    <h6 class="text-primary"><i class="fas fa-puzzle-piece me-1"></i>Chunks (${properties.chunk_count})</h6>
+                    <h6 class="text-primary"><i class="bi bi-puzzle me-1"></i>Chunks (${properties.chunk_count})</h6>
                     <div class="table-responsive" style="max-height: 200px; overflow-y: auto;">
                         <table class="table table-sm">
                             <thead>
@@ -2055,7 +2026,7 @@ function createPropertiesContent(properties) {
         html += `
             <div class="row mt-3">
                 <div class="col-12">
-                    <h6 class="text-primary"><i class="fas fa-tags me-1"></i>Extended Attributes</h6>
+                    <h6 class="text-primary"><i class="bi bi-tags me-1"></i>Extended Attributes</h6>
                     <table class="table table-sm">
         `;
 
@@ -2176,7 +2147,7 @@ function showSecretKey(accessKey, secretKey) {
 
     const content = `
         <div class="alert alert-info">
-            <i class="fas fa-info-circle me-2"></i>
+            <i class="bi bi-info-circle me-2"></i>
             <strong>Access Key Details:</strong> These credentials provide access to your object storage. Keep them secure and don't share them.
         </div>
         <div class="mb-3">
@@ -2184,7 +2155,7 @@ function showSecretKey(accessKey, secretKey) {
             <div class="input-group">
                 <input type="text" id="${modalId}_accessKey" class="form-control" value="${escapedAccessKey}" readonly>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_accessKey')">
-                    <i class="fas fa-copy"></i>
+                    <i class="bi bi-copy"></i>
                 </button>
             </div>
         </div>
@@ -2193,7 +2164,7 @@ function showSecretKey(accessKey, secretKey) {
             <div class="input-group">
                 <input type="text" id="${modalId}_secretKey" class="form-control" value="${escapedSecretKey}" readonly>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_secretKey')">
-                    <i class="fas fa-copy"></i>
+                    <i class="bi bi-copy"></i>
                 </button>
             </div>
         </div>
@@ -2203,7 +2174,7 @@ function showSecretKey(accessKey, secretKey) {
                 <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>export AWS_ACCESS_KEY_ID=${escapedAccessKey}
 export AWS_SECRET_ACCESS_KEY=${escapedSecretKey}</textarea>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_exportCommands')">
-                    <i class="fas fa-copy"></i>
+                    <i class="bi bi-copy"></i>
                 </button>
             </div>
         </div>
@@ -2219,7 +2190,7 @@ function showNewAccessKeyModal(accessKeyData) {
 
     const content = `
         <div class="alert alert-success">
-            <i class="fas fa-check-circle me-2"></i>
+            <i class="bi bi-check-circle me-2"></i>
             <strong>Success!</strong> Your new access key has been created.
         </div>
         <div class="mb-3">
@@ -2227,7 +2198,7 @@ function showNewAccessKeyModal(accessKeyData) {
             <div class="input-group">
                 <input type="text" id="${modalId}_accessKey" class="form-control" value="${escapedAccessKey}" readonly>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_accessKey')">
-                    <i class="fas fa-copy"></i>
+                    <i class="bi bi-copy"></i>
                 </button>
             </div>
         </div>
@@ -2236,7 +2207,7 @@ function showNewAccessKeyModal(accessKeyData) {
             <div class="input-group">
                 <input type="text" id="${modalId}_secretKey" class="form-control" value="${escapedSecretKey}" readonly>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_secretKey')">
-                    <i class="fas fa-copy"></i>
+                    <i class="bi bi-copy"></i>
                 </button>
             </div>
         </div>
@@ -2246,7 +2217,7 @@ function showNewAccessKeyModal(accessKeyData) {
                 <textarea id="${modalId}_exportCommands" class="form-control font-monospace" rows="2" readonly>export AWS_ACCESS_KEY_ID=${escapedAccessKey}
 export AWS_SECRET_ACCESS_KEY=${escapedSecretKey}</textarea>
                 <button class="btn btn-outline-secondary" onclick="copyFromInput('${modalId}_exportCommands')">
-                    <i class="fas fa-copy"></i>
+                    <i class="bi bi-copy"></i>
                 </button>
             </div>
         </div>

@@ -473,8 +473,11 @@ func (e *PolicyEngine) EvaluateTrustPolicy(ctx context.Context, trustPolicy *Pol
 		return nil, fmt.Errorf("trust policy cannot be nil")
 	}
 
+	// A trust policy is deny-by-default, whatever the engine's DefaultEffect:
+	// a role may be assumed only by a principal a trust statement explicitly
+	// allows.
 	result := &EvaluationResult{
-		Effect: Effect(e.config.DefaultEffect),
+		Effect: EffectDeny,
 		EvaluationDetails: &EvaluationDetails{
 			Principal:         evalCtx.Principal,
 			Action:            evalCtx.Action,
@@ -511,7 +514,7 @@ func (e *PolicyEngine) EvaluateTrustPolicy(ctx context.Context, trustPolicy *Pol
 	// AWS IAM evaluation logic:
 	// 1. If there's an explicit Deny, the result is Deny
 	// 2. If there's an Allow and no Deny, the result is Allow
-	// 3. Otherwise, use the default effect
+	// 3. Otherwise, the implicit deny stands
 	if explicitDeny {
 		result.Effect = EffectDeny
 	} else if hasAllow {
@@ -650,7 +653,7 @@ func (e *PolicyEngine) matchesActions(actions []string, requestedAction string, 
 // matchesResources checks if any resource in the list matches the requested resource
 func (e *PolicyEngine) matchesResources(resources []string, requestedResource string, evalCtx *EvaluationContext) bool {
 	for _, resource := range resources {
-		if awsIAMMatch(resource, requestedResource, evalCtx) {
+		if awsIAMResourceMatch(resource, requestedResource, evalCtx) {
 			return true
 		}
 	}
@@ -1247,6 +1250,19 @@ func awsIAMMatch(pattern, value string, evalCtx *EvaluationContext) bool {
 		return wildcard.MatchesWildcard(strings.ToLower(expandedPattern), strings.ToLower(value))
 	}
 
+	return false
+}
+
+// awsIAMResourceMatch matches resource ARNs case-sensitively: object keys and
+// identity names that differ only in case name different resources.
+func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool {
+	expandedPattern := expandPolicyVariables(pattern, evalCtx)
+	if expandedPattern == "*" || expandedPattern == value {
+		return true
+	}
+	if strings.Contains(expandedPattern, "*") || strings.Contains(expandedPattern, "?") {
+		return wildcard.MatchesWildcard(expandedPattern, value)
+	}
 	return false
 }
 

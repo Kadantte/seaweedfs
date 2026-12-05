@@ -7,4 +7,4 @@
 
 pub mod namespace;
 
-pub use namespace::{parse_id, NamespaceClient, TableDescription};
+pub use namespace::{NamespaceClient, SigningKey, TableDescription, parse_id};

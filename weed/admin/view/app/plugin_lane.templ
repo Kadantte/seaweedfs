@@ -16,30 +16,31 @@ templ PluginLane(page string, lane string) {
             <div class="col-12">
                 <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
                     <div>
-                        <h2 class="mb-0"><i class="fas fa-layer-group me-2"></i>{ lane } Lane Workers</h2>
+                        <h2 class="mb-0"><i class="bi bi-layers me-2"></i>{ lane } Lane Workers</h2>
                         <p class="text-muted mb-0">Workers and scheduler status for the { lane } scheduling lane.</p>
                     </div>
                     <div class="btn-group">
                         <a href={ dash.PUrl(ctx, "/plugin") } class="btn btn-outline-secondary">
-                            <i class="fas fa-arrow-left me-1"></i>All Workers
+                            <i class="bi bi-arrow-left me-1"></i>All Workers
                         </a>
                         <button type="button" class="btn btn-outline-secondary" id="plugin-lane-refresh-btn">
-                            <i class="fas fa-sync-alt me-1"></i>Refresh
+                            <i class="bi bi-arrow-repeat me-1"></i>Refresh
                         </button>
                     </div>
                 </div>
             </div>
         </div>
 
+        @PluginSchedulerStatus()
         <div class="row mb-3">
             <div class="col-12">
                 <div class="card">
                     <div class="card-header">
-                        <h5 class="card-title mb-0"><i class="fas fa-server me-2"></i>Lane Scheduler Status</h5>
+                        <h5 class="card-title mb-0"><i class="bi bi-server me-2"></i>Lane Scheduler Status</h5>
                     </div>
                     <div class="card-body" id="plugin-lane-scheduler-status">
                         <div class="text-center text-muted py-3">
-                            <i class="fas fa-spinner fa-spin me-1"></i>Loading scheduler status...
+                            <i class="bi bi-arrow-repeat icon-spin me-1"></i>Loading scheduler status...
                         </div>
                     </div>
                 </div>
@@ -50,11 +51,11 @@ templ PluginLane(page string, lane string) {
             <div class="col-12">
                 <div class="card">
                     <div class="card-header">
-                        <h5 class="card-title mb-0"><i class="fas fa-tasks me-2"></i>Job Types</h5>
+                        <h5 class="card-title mb-0"><i class="bi bi-list-check me-2"></i>Job Types</h5>
                     </div>
                     <div class="card-body" id="plugin-lane-job-types">
                         <div class="text-center text-muted py-3">
-                            <i class="fas fa-spinner fa-spin me-1"></i>Loading job types...
+                            <i class="bi bi-arrow-repeat icon-spin me-1"></i>Loading job types...
                         </div>
                     </div>
                 </div>
@@ -65,11 +66,11 @@ templ PluginLane(page string, lane string) {
             <div class="col-12">
                 <div class="card">
                     <div class="card-header">
-                        <h5 class="card-title mb-0"><i class="fas fa-plug me-2"></i>Connected Workers</h5>
+                        <h5 class="card-title mb-0"><i class="bi bi-plug me-2"></i>Connected Workers</h5>
                     </div>
                     <div class="card-body" id="plugin-lane-workers">
                         <div class="text-center text-muted py-3">
-                            <i class="fas fa-spinner fa-spin me-1"></i>Loading workers...
+                            <i class="bi bi-arrow-repeat icon-spin me-1"></i>Loading workers...
                         </div>
                     </div>
                 </div>
@@ -102,16 +103,17 @@ templ PluginLane(page string, lane string) {
         }
 
         function renderSchedulerStatus(data) {
+            window.renderPluginSchedulerStatus(data || {});
             if (!data || !data.scheduler) return '<div class="text-muted">No scheduler data</div>';
             const s = data.scheduler;
             let html = '<div class="row">';
             html += '<div class="col-md-3"><strong>Phase:</strong> ' + (s.current_phase || 'idle') + '</div>';
             html += '<div class="col-md-3"><strong>Idle Sleep:</strong> ' + (s.idle_sleep_seconds || 0) + 's</div>';
             html += '<div class="col-md-3"><strong>Current Job Type:</strong> ' + (s.current_job_type || '-') + '</div>';
-            html += '<div class="col-md-3"><strong>Next Detection:</strong> ' + (s.next_detection_at ? new Date(s.next_detection_at).toLocaleTimeString() : '-') + '</div>';
+            html += '<div class="col-md-3"><strong>Next scheduled check:</strong> ' + (s.next_detection_at ? new Date(s.next_detection_at).toLocaleString() : '-') + '</div>';
             html += '</div>';
             if (s.job_types && s.job_types.length > 0) {
-                html += '<hr><table class="table table-sm table-hover mb-0"><thead><tr><th>Job Type</th><th>Enabled</th><th>Interval</th><th>In Flight</th><th>Next Detection</th></tr></thead><tbody>';
+                html += '<hr><table class="table table-sm table-hover mb-0"><thead><tr><th>Job Type</th><th>Enabled</th><th>Interval</th><th>In Flight</th><th>Next scheduled check</th></tr></thead><tbody>';
                 s.job_types.forEach(jt => {
                     html += '<tr>';
                     html += '<td>' + jt.job_type + '</td>';
@@ -168,6 +170,8 @@ templ PluginLane(page string, lane string) {
         }
 
         refresh();
+        const timer = setInterval(refresh, 10000);
+        window.addEventListener('beforeunload', function() { clearInterval(timer); });
         const btn = document.getElementById('plugin-lane-refresh-btn');
         if (btn) btn.addEventListener('click', refresh);
     })();

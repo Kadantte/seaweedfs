@@ -4,14 +4,19 @@ import (
 	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+const nfsExportForgottenInodes = 1 << 16
+
 type InodeToPath struct {
 	sync.RWMutex
 	nextInodeId     uint64
+	forgotten       *lru.Cache[uint64, util.FullPath]
+	forgottenInodes map[util.FullPath]uint64
 	cacheMetaTtlSec time.Duration
 	inode2path      map[uint64]*InodeEntry
 	path2inode      map[util.FullPath]uint64
@@ -21,6 +26,25 @@ type InodeToPath struct {
 	// dirPaths indexes the same states by path, so a directory lookup never
 	// goes through the map that holds one full path per inode.
 	dirPaths map[util.FullPath]*dirState
+	// wasCachedDirs remembers directories that once held a fully cached
+	// listing. Unlike the flags on dirState it survives invalidation, idle
+	// eviction, and the state drop on kernel Forget, so a lookup can rebuild
+	// a dropped listing instead of reading through per entry forever.
+	// MarkDirectoryReadThrough removes oversized directories from it,
+	// RemovePath drops deleted ones, and wasCachedOrder bounds the retained
+	// history with FIFO eviction. Records are tagged with an insertion
+	// generation so a stale queue slot can never evict a path's newer record.
+	wasCachedDirs  map[util.FullPath]uint64
+	wasCachedOrder []wasCachedEntry
+	wasCachedGen   uint64
+}
+
+// wasCachedEntry pairs a queued path with the insertion generation that put
+// it there; removals leave the slot behind, and only a matching generation
+// may evict the live record.
+type wasCachedEntry struct {
+	path util.FullPath
+	gen  uint64
 }
 
 // InodeEntry exists per inode the kernel references. Directory cache state is
@@ -34,19 +58,26 @@ type InodeEntry struct {
 }
 
 type dirState struct {
-	path              util.FullPath
-	isChildrenCached  bool
-	readDirDirect     bool
-	cachedExpiresTime time.Time
-	lastAccess        time.Time
-	lastRefresh       time.Time
-	subdirCount       int32 // tracked in-memory for POSIX directory nlink
+	path               util.FullPath
+	isChildrenCached   bool
+	readDirDirect      bool
+	cachedExpiresTime  time.Time
+	lastAccess         time.Time
+	lastRefresh        time.Time
+	lastRebuildAttempt time.Time
+	// lastSectionAttempts backs off section refreshes per section (keyed by
+	// the section's lower bound) so one failing range does not stall the
+	// rest of the directory.
+	lastSectionAttempts map[string]time.Time
+	subdirCount         int32 // tracked in-memory for POSIX directory nlink
 }
 
 func (d *dirState) resetCacheState() {
 	d.isChildrenCached = false
 	d.readDirDirect = false
 	d.cachedExpiresTime = time.Time{}
+	d.lastRebuildAttempt = time.Time{}
+	d.lastSectionAttempts = nil
 }
 
 // appendPaths appends every path the inode is reachable by, primary first.
@@ -131,6 +162,7 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 		path2inode:      make(map[util.FullPath]uint64),
 		dirStates:       make(map[uint64]*dirState),
 		dirPaths:        make(map[util.FullPath]*dirState),
+		wasCachedDirs:   make(map[util.FullPath]uint64),
 		cacheMetaTtlSec: time.Second * time.Duration(ttlSec),
 	}
 	t.inode2path[1] = &InodeEntry{
@@ -141,6 +173,59 @@ func NewInodeToPath(root util.FullPath, ttlSec int) *InodeToPath {
 	t.path2inode[root] = 1
 
 	return t
+}
+
+// RetainForgotten keeps the paths of the last n inodes the kernel forgot, so a
+// file handle it decodes after evicting the inode can still be resolved.
+func (i *InodeToPath) RetainForgotten(n int) {
+	i.forgottenInodes = make(map[util.FullPath]uint64)
+	i.forgotten, _ = lru.NewWithEvict(n, func(inode uint64, path util.FullPath) {
+		if i.forgottenInodes[path] == inode {
+			delete(i.forgottenInodes, path)
+		}
+	})
+}
+
+// moveForgotten keeps a forgotten inode's retained path current across a
+// rename, reporting whether it moved one. Requires the table lock.
+func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath) bool {
+	inode, found := i.forgottenInodes[sourcePath]
+	if !found {
+		return false
+	}
+	delete(i.forgottenInodes, sourcePath)
+	if path, retained := i.forgotten.Peek(inode); !retained || path != sourcePath {
+		return false
+	}
+	i.forgotten.Add(inode, targetPath)
+	i.forgottenInodes[targetPath] = inode
+	return true
+}
+
+// RememberForgotten retains path as that of a forgotten inode, one an earlier
+// mount handed out, unless the table already knows the inode or the path.
+func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	if i.forgotten == nil || i.forgotten.Contains(inode) {
+		return
+	}
+	if _, live := i.inode2path[inode]; live {
+		return
+	}
+	if _, taken := i.forgottenInodes[path]; taken {
+		return
+	}
+	i.forgotten.Add(inode, path)
+	i.forgottenInodes[path] = inode
+}
+
+// GetForgottenPath returns the path of an inode the kernel forgot, if retained.
+func (i *InodeToPath) GetForgottenPath(inode uint64) (util.FullPath, bool) {
+	if i.forgotten == nil {
+		return "", false
+	}
+	return i.forgotten.Get(inode)
 }
 
 // EnsurePath make sure the full path is tracked, used by symlink.
@@ -174,9 +259,13 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 	}
 	i.path2inode[path] = inode
 
-	if _, found := i.inode2path[inode]; found {
+	if ie, known := i.inode2path[inode]; known {
+		// Another name of a hard link the table already holds.
+		if !found {
+			ie.addPath(path)
+		}
 		if isLookup {
-			i.inode2path[inode].nlookup++
+			ie.nlookup++
 		}
 	} else {
 		nlookup := uint64(0)
@@ -190,9 +279,42 @@ func (i *InodeToPath) Lookup(path util.FullPath, unixTime int64, isDirectory boo
 		if isDirectory {
 			i.setDirState(inode, &dirState{path: path})
 		}
+		if i.forgotten != nil {
+			i.forgotten.Remove(inode)
+		}
 	}
 
 	return inode
+}
+
+// LookupHandle takes a lookup reference on inode, the node id of a file handle
+// being decoded, entering it at path when it was forgotten. It reports false,
+// changing nothing, when the inode is forgotten and path is no longer its
+// retained path or now names another inode.
+func (i *InodeToPath) LookupHandle(path util.FullPath, inode uint64, isDirectory bool) bool {
+	i.Lock()
+	defer i.Unlock()
+	if ie, known := i.inode2path[inode]; known {
+		ie.nlookup++
+		return true
+	}
+	if i.forgotten != nil {
+		if retained, found := i.forgotten.Peek(inode); !found || retained != path {
+			return false
+		}
+	}
+	if current, taken := i.path2inode[path]; taken && current != inode {
+		return false
+	}
+	i.path2inode[path] = inode
+	i.inode2path[inode] = &InodeEntry{path: path, nlookup: 1}
+	if isDirectory {
+		i.setDirState(inode, &dirState{path: path})
+	}
+	if i.forgotten != nil {
+		i.forgotten.Remove(inode)
+	}
+	return true
 }
 
 // IncrementNlookup takes one more reference on an inode already in the table,
@@ -232,7 +354,7 @@ func (i *InodeToPath) AllocateInode(path util.FullPath, unixTime int64) uint64 {
 	defer i.Unlock()
 	inode := path.AsInode(unixTime)
 	for _, found := i.inode2path[inode]; found; inode++ {
-		_, found = i.inode2path[inode]
+		_, found = i.inode2path[inode+1]
 	}
 	return inode
 }
@@ -315,8 +437,34 @@ func (i *InodeToPath) MarkChildrenCached(fullpath util.FullPath) {
 	now := time.Now()
 	d.lastAccess = now
 	d.lastRefresh = now
+	d.lastRebuildAttempt = time.Time{}
+	d.lastSectionAttempts = nil
+	i.markWasCached(fullpath)
 	if i.cacheMetaTtlSec > 0 {
 		d.cachedExpiresTime = now.Add(i.cacheMetaTtlSec)
+	}
+}
+
+// maxWasCachedDirs bounds how many dropped listings a lookup may rebuild:
+// past it the oldest record is evicted and that directory reads through per
+// entry, the same end state as a never-cached one.
+const maxWasCachedDirs = 16384
+
+// markWasCached records a directory as once-cached, evicting the oldest
+// record past maxWasCachedDirs. Callers hold the write lock.
+func (i *InodeToPath) markWasCached(fullpath util.FullPath) {
+	if _, ok := i.wasCachedDirs[fullpath]; ok {
+		return
+	}
+	i.wasCachedGen++
+	i.wasCachedDirs[fullpath] = i.wasCachedGen
+	i.wasCachedOrder = append(i.wasCachedOrder, wasCachedEntry{path: fullpath, gen: i.wasCachedGen})
+	for len(i.wasCachedOrder) > maxWasCachedDirs {
+		oldest := i.wasCachedOrder[0]
+		i.wasCachedOrder = i.wasCachedOrder[1:]
+		if gen, ok := i.wasCachedDirs[oldest.path]; ok && gen == oldest.gen {
+			delete(i.wasCachedDirs, oldest.path)
+		}
 	}
 }
 
@@ -333,6 +481,72 @@ func (i *InodeToPath) IsChildrenCached(fullpath util.FullPath) bool {
 	return false
 }
 
+// ShouldRebuildExpiredDir reports whether a lookup should re-list the
+// directory into the cache, backing off for cooldown after a failed attempt.
+// It covers a fully cached directory whose TTL elapsed — a plain expiry keeps
+// isChildrenCached set, unlike invalidation or eviction — and a directory
+// whose previously cached listing was dropped by invalidation, idle eviction,
+// or a kernel Forget. A never-cached or read-through directory keeps reading
+// through: caching one on a single lookup is how oversized listings get
+// pinned, so only a directory that proved cacheable earns the rebuild.
+func (i *InodeToPath) ShouldRebuildExpiredDir(fullpath util.FullPath, cooldown time.Duration) bool {
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStateOf(fullpath)
+	if d == nil || d.readDirDirect {
+		return false
+	}
+	if d.isChildrenCached {
+		if d.cachedExpiresTime.IsZero() || time.Now().Before(d.cachedExpiresTime) {
+			return false
+		}
+	} else if _, was := i.wasCachedDirs[fullpath]; !was {
+		return false
+	}
+	return d.lastRebuildAttempt.IsZero() || time.Since(d.lastRebuildAttempt) >= cooldown
+}
+
+// MarkRebuildAttempt records that a rebuild was attempted at now, so
+// ShouldRebuildExpiredDir backs off for the cooldown before retrying.
+func (i *InodeToPath) MarkRebuildAttempt(fullpath util.FullPath, now time.Time) {
+	i.Lock()
+	defer i.Unlock()
+	if d := i.dirStateOf(fullpath); d != nil {
+		d.lastRebuildAttempt = now
+	}
+}
+
+// ShouldRefreshStaleSection reports whether a lookup should re-list the
+// stale section of a still-cached directory, backing off for cooldown after
+// a failed attempt on that same section — a neighbouring range's failure
+// does not stall this one. sectionKey is the section's lower bound.
+func (i *InodeToPath) ShouldRefreshStaleSection(fullpath util.FullPath, sectionKey string, cooldown time.Duration) bool {
+	i.RLock()
+	defer i.RUnlock()
+	d := i.dirStateOf(fullpath)
+	if d == nil || d.readDirDirect || !d.isChildrenCached {
+		return false
+	}
+	last, ok := d.lastSectionAttempts[sectionKey]
+	return !ok || time.Since(last) >= cooldown
+}
+
+// MarkSectionRefreshAttempt records that a refresh of the section keyed by
+// sectionKey was attempted at now — the section-level analog of
+// MarkRebuildAttempt.
+func (i *InodeToPath) MarkSectionRefreshAttempt(fullpath util.FullPath, sectionKey string, now time.Time) {
+	i.Lock()
+	defer i.Unlock()
+	d := i.dirStateOf(fullpath)
+	if d == nil {
+		return
+	}
+	if d.lastSectionAttempts == nil {
+		d.lastSectionAttempts = make(map[string]time.Time)
+	}
+	d.lastSectionAttempts[sectionKey] = now
+}
+
 func (i *InodeToPath) HasInode(inode uint64) bool {
 	if inode == 1 {
 		return true
@@ -341,6 +555,17 @@ func (i *InodeToPath) HasInode(inode uint64) bool {
 	defer i.RUnlock()
 	_, found := i.inode2path[inode]
 	return found
+}
+
+// DirectoryInodes returns the inodes of the directories the kernel holds.
+func (i *InodeToPath) DirectoryInodes() []uint64 {
+	i.RLock()
+	defer i.RUnlock()
+	inodes := make([]uint64, 0, len(i.dirStates))
+	for inode := range i.dirStates {
+		inodes = append(inodes, inode)
+	}
+	return inodes
 }
 
 func (i *InodeToPath) InvalidateAllChildrenCache() {
@@ -416,6 +641,7 @@ func (i *InodeToPath) MarkDirectoryReadThrough(fullpath util.FullPath, now time.
 	d.cachedExpiresTime = time.Time{}
 	d.lastAccess = now
 	d.lastRefresh = time.Time{}
+	delete(i.wasCachedDirs, fullpath)
 	return true
 }
 
@@ -483,7 +709,28 @@ func (i *InodeToPath) AddPath(inode uint64, path util.FullPath) {
 	}
 }
 
-func (i *InodeToPath) RemovePath(path util.FullPath) {
+// RemovePathOf takes path away from inode when the path is still the inode's,
+// and reports whether it was. Checked and removed under one lock: a rename on
+// this mount may have given the path to another inode since the caller looked,
+// and that mapping is not the caller's to drop.
+func (i *InodeToPath) RemovePathOf(inode uint64, path util.FullPath) bool {
+	i.Lock()
+	defer i.Unlock()
+	if current, found := i.path2inode[path]; !found || current != inode {
+		return false
+	}
+	delete(i.path2inode, path)
+	i.dropDirPath(inode)
+	i.removePathFromInode2Path(inode, path)
+	return true
+}
+
+// RemovePath drops the name. onStillReferenced, if given, runs under the
+// table's lock when the kernel still holds lookup references to the inode:
+// such an inode keeps receiving requests until the final forget, and holding
+// the lock is what keeps that forget from racing whatever per-inode state the
+// callback installs — Forget releases under the same lock.
+func (i *InodeToPath) RemovePath(path util.FullPath, onStillReferenced func(inode uint64)) {
 	i.Lock()
 	defer i.Unlock()
 	inode, found := i.path2inode[path]
@@ -491,7 +738,55 @@ func (i *InodeToPath) RemovePath(path util.FullPath) {
 		delete(i.path2inode, path)
 		i.dropDirPath(inode)
 		i.removePathFromInode2Path(inode, path)
+		if ie := i.inode2path[inode]; ie != nil && ie.nlookup > 0 && onStillReferenced != nil {
+			onStillReferenced(inode)
+		}
 	}
+	// A deleted name must never justify a listing rebuild; the record is
+	// keyed by path, so drop it even when the inode was already forgotten.
+	delete(i.wasCachedDirs, path)
+}
+
+// RemoveAlias drops a name only while its inode keeps another one, returning
+// the inode's primary path afterwards. A sole name stays for a delayed rename
+// to move.
+func (i *InodeToPath) RemoveAlias(path util.FullPath) (util.FullPath, bool) {
+	i.Lock()
+	defer i.Unlock()
+	inode, found := i.path2inode[path]
+	if !found {
+		return "", false
+	}
+	return i.removeAlias(inode, path)
+}
+
+// RemoveAliasOf drops path only while it still names inode and the inode
+// keeps another name. Ownership is checked under the same lock as removal.
+func (i *InodeToPath) RemoveAliasOf(inode uint64, path util.FullPath) (util.FullPath, bool) {
+	i.Lock()
+	defer i.Unlock()
+	if current, found := i.path2inode[path]; !found || current != inode {
+		return "", false
+	}
+	return i.removeAlias(inode, path)
+}
+
+// removeAlias requires the table lock and a path that belongs to inode.
+func (i *InodeToPath) removeAlias(inode uint64, path util.FullPath) (util.FullPath, bool) {
+	ie := i.inode2path[inode]
+	if ie == nil {
+		return "", false
+	}
+	survives := false
+	for _, p := range ie.appendPaths(nil) {
+		survives = survives || p != path
+	}
+	if !survives {
+		return "", false
+	}
+	delete(i.path2inode, path)
+	ie.removeOnePath(path)
+	return ie.path, true
 }
 
 func (i *InodeToPath) removePathFromInode2Path(inode uint64, path util.FullPath) {
@@ -508,7 +803,7 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath) (sourceInod
 	i.Lock()
 	defer i.Unlock()
 	sourceInode, sourceFound := i.path2inode[sourcePath]
-	if !sourceFound {
+	if !sourceFound && !i.moveForgotten(sourcePath, targetPath) {
 		// Nothing of ours to move: the source was never visited here, or a
 		// redelivery already moved it. Whatever sits at the target is not ours
 		// to take apart on the strength of an absent source, and deciding that
@@ -520,6 +815,17 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath) (sourceInod
 		i.removePathFromInode2Path(targetInode, targetPath)
 		delete(i.path2inode, targetPath)
 		i.dropDirPath(targetInode)
+	}
+	if !sourceFound {
+		return 0, targetInode
+	}
+	// The rebuild eligibility travels with the directory: the target keeps it
+	// when the source earned it, and an overwritten target loses its own.
+	_, sourceWasCached := i.wasCachedDirs[sourcePath]
+	delete(i.wasCachedDirs, sourcePath)
+	delete(i.wasCachedDirs, targetPath)
+	if sourceWasCached {
+		i.markWasCached(targetPath)
 	}
 	delete(i.path2inode, sourcePath)
 	i.path2inode[targetPath] = sourceInode
@@ -558,6 +864,10 @@ func (i *InodeToPath) Forget(inode, nlookup uint64, onRelease func(inode uint64)
 		if path.nlookup == 0 {
 			if onRelease != nil {
 				onRelease(inode)
+			}
+			if i.forgotten != nil {
+				i.forgotten.Add(inode, path.path)
+				i.forgottenInodes[path.path] = inode
 			}
 			if _, isDir := i.dirStates[inode]; isDir && onForgetDir != nil {
 				dirPaths = path.appendPaths(nil)

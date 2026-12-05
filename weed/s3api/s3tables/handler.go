@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
@@ -19,27 +20,45 @@ const (
 	TablesPath       = s3_constants.DefaultBucketsPath
 	DefaultAccountID = "000000000000"
 	DefaultRegion    = "us-east-1"
+	// StagedTablesDirName holds the Iceberg stage-create markers of a bucket.
+	StagedTablesDirName = ".iceberg_staged"
 
 	// Extended entry attributes for metadata storage
-	ExtendedKeyTableBucket     = "s3tables.tableBucket"
-	ExtendedKeyMetadata        = "s3tables.metadata"
-	ExtendedKeyMetadataVersion = "s3tables.metadataVersion"
-	ExtendedKeyPolicy          = "s3tables.policy"
-	ExtendedKeyTags            = "s3tables.tags"
-	ExtendedKeyMaintenance     = "s3tables.maintenance"
+	ExtendedKeyTableBucket     = s3_constants.ExtS3TablesPrefix + "tableBucket"
+	ExtendedKeyMetadata        = s3_constants.ExtS3TablesPrefix + "metadata"
+	ExtendedKeyMetadataVersion = s3_constants.ExtS3TablesPrefix + "metadataVersion"
+	ExtendedKeyPolicy          = s3_constants.ExtS3TablesPrefix + "policy"
+	ExtendedKeyTags            = s3_constants.ExtS3TablesPrefix + "tags"
+	ExtendedKeyMaintenance     = s3_constants.ExtS3TablesPrefix + "maintenance"
 	// Written by the maintenance worker, read by GetTableMaintenanceJobStatus.
 	// Separate from ExtendedKeyMaintenance so worker and operator writes do not
 	// contend on the same attribute.
-	ExtendedKeyMaintenanceStatus = "s3tables.maintenanceStatus"
-	ExtendedKeyEntryType         = "s3tables.entryType"
+	ExtendedKeyMaintenanceStatus = s3_constants.ExtS3TablesPrefix + "maintenanceStatus"
+	ExtendedKeyEntryType         = s3_constants.ExtS3TablesPrefix + "entryType"
+	// ExtendedKeyDeleting marks a catalog record claimed by an in-flight
+	// create, delete or rename, so the claim survives until the operation
+	// finishes or releases it. A table carries "create", "delete" or "rename";
+	// a namespace being deleted carries the random claim token written by
+	// claimForDelete.
+	ExtendedKeyDeleting = s3_constants.ExtS3TablesPrefix + "deleting"
+	// ExtendedKeyMoving holds the metadata an update moving a record's root is
+	// about to write, so the record holds both roots until the move lands.
+	ExtendedKeyMoving = s3_constants.ExtS3TablesPrefix + "moving"
+
+	// ExtendedKeyVectorPolicy is written by the S3 Vectors service on table
+	// buckets. It lives here rather than in the vectors package so the catalog
+	// can assert it in its update preconditions: a whole-entry write that does
+	// not know the key could silently erase a concurrently saved vector policy.
+	ExtendedKeyVectorPolicy = "s3vectors-policy"
 
 	// Entry-type marker values for ExtendedKeyEntryType. Absent or "table" means
 	// a table; views are stored like tables but tagged "view".
 	EntryTypeTable = "table"
 	EntryTypeView  = "view"
 
-	// Maximum request body size (10MB)
-	maxRequestBodySize = 10 * 1024 * 1024
+	// MaxRequestBodySize is the largest request body the handler reads (10MB).
+	// In-process callers that send a table's full metadata check against it.
+	MaxRequestBodySize = 10 * 1024 * 1024
 )
 
 var (
@@ -57,11 +76,14 @@ const (
 
 // S3TablesHandler handles S3 Tables API requests
 type S3TablesHandler struct {
-	region        string
-	accountID     string
-	defaultAllow  bool // Whether to allow access by default (for zero-config IAM)
-	trusted       bool // Trusted local tooling (shell/admin) bypasses authorization
-	iamAuthorizer IAMAuthorizer
+	region          string
+	accountID       string
+	defaultAllow    bool // Whether to allow access by default (for zero-config IAM)
+	trusted         bool // Trusted local tooling (shell/admin) bypasses authorization
+	iamAuthorizer   IAMAuthorizer
+	localAccountIDs func(string) bool
+	oidcIssuers     func(context.Context) []string
+	canEncrypt      func() bool
 }
 
 // NewS3TablesHandler creates a new S3 Tables handler
@@ -98,6 +120,26 @@ func (h *S3TablesHandler) SetTrusted(trusted bool) {
 	h.trusted = trusted
 }
 
+// SetLocalAccountChecker injects the predicate that recognizes account IDs of
+// configured local identities, so a stored owner that names one is never
+// re-anchored to an OIDC subject.
+func (h *S3TablesHandler) SetLocalAccountChecker(fn func(string) bool) {
+	h.localAccountIDs = fn
+}
+
+// SetTrustedIssuerSource injects the configured OIDC issuer set. A federated
+// STS session carries no asserted issuers, so its legacy owner checks read it.
+func (h *S3TablesHandler) SetTrustedIssuerSource(fn func(context.Context) []string) {
+	h.oidcIssuers = fn
+}
+
+// SetEncryptionChecker injects the predicate that tells whether the gateway
+// holds an SSE-S3 key, so a bucket whose declared AES256 the write path
+// applies is not created where every write would then fail.
+func (h *S3TablesHandler) SetEncryptionChecker(fn func() bool) {
+	h.canEncrypt = fn
+}
+
 // FilerClient interface for filer operations
 type FilerClient interface {
 	WithFilerClient(streamingMode bool, fn func(client filer_pb.SeaweedFilerClient) error) error
@@ -118,6 +160,14 @@ func (h *S3TablesHandler) HandleRequest(w http.ResponseWriter, r *http.Request, 
 	}
 
 	glog.V(3).Infof("S3Tables: handling operation %s", operation)
+
+	// the status the handler answers decides how its error is logged (logRequestError)
+	sw := &statusRecorder{ResponseWriter: w}
+	w = sw
+	fence := h.fenceVectorNamespace(w, r, filerClient, operation)
+	if fence != nil {
+		w, filerClient = fence, fence
+	}
 
 	var err error
 	switch operation {
@@ -214,10 +264,54 @@ func (h *S3TablesHandler) HandleRequest(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	if fence != nil {
+		fence.settle()
+	}
 	if err != nil {
-		glog.Errorf("S3Tables: error handling %s: %v", operation, err)
+		logRequestError(operation, sw.status, err)
 	}
 }
+
+// A refusal the handler answered with a 4xx (access denied, not authorized,
+// not found, already exists, not empty) is the API working as intended, not a
+// server fault; it is logged at V(1). A 5xx, or an error returned without any
+// status written, stays at ERROR.
+var (
+	logClientRefusal = func(format string, args ...interface{}) { glog.V(1).Infof(format, args...) }
+	logServerError   = glog.Errorf
+)
+
+func logRequestError(operation string, status int, err error) {
+	if status >= 400 && status < 500 {
+		logClientRefusal("S3Tables: %s refused (%d): %v", operation, status, err)
+		return
+	}
+	logServerError("S3Tables: error handling %s: %v", operation, err)
+}
+
+// statusRecorder remembers the first status written through it.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if s.status == 0 {
+		s.status = code
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if s.status == 0 {
+		s.status = http.StatusOK
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.NewResponseController reach the underlying writer, so it
+// flushes (or reports ErrNotSupported) exactly as that writer does.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 // Principal/authorization helpers
 
@@ -238,20 +332,12 @@ func (h *S3TablesHandler) getAccountID(r *http.Request) string {
 			// Prefer stable claims from JWT/STS identities. Only "sub" is guaranteed durable per OIDC;
 			// preferred_username is ergonomic but can rotate and may orphan ownership data, while email
 			// is explicitly excluded to avoid storing PII in metadata.
-			claimsField := val.FieldByName("Claims")
-			if claimsField.IsValid() && claimsField.Kind() == reflect.Map && !claimsField.IsNil() && claimsField.Type().Key().Kind() == reflect.String {
-				for _, claimKey := range []string{"sub", "preferred_username"} {
-					claimVal := claimsField.MapIndex(reflect.ValueOf(claimKey))
-					if !claimVal.IsValid() {
-						continue
-					}
-					if claimVal.Kind() == reflect.Interface && !claimVal.IsNil() {
-						claimVal = claimVal.Elem()
-					}
-					if claimVal.Kind() == reflect.String {
-						if principal := normalizePrincipalID(claimVal.String()); principal != "" {
-							return principal
-						}
+			if claims := identityClaimsMap(val); claims != nil {
+				// aws:userid is the issuer-namespaced (sub, iss) hash; a bare
+				// sub or preferred_username collides across providers.
+				for _, claimKey := range []string{"aws:userid", "sub", "preferred_username"} {
+					if principal := normalizePrincipalID(claimString(claims, claimKey)); principal != "" {
+						return principal
 					}
 				}
 			}
@@ -283,10 +369,69 @@ func (h *S3TablesHandler) getAccountID(r *http.Request) string {
 
 	if accountID := r.Header.Get(s3_constants.AmzAccountId); accountID != "" {
 		if principal := normalizePrincipalID(accountID); principal != "" {
-			return principal
+			if principal != s3_constants.AccountAdminId || hasAdminAction(getIdentityActions(r)) {
+				return principal
+			}
 		}
 	}
 	return h.accountID
+}
+
+// identityClaimsMap extracts the Claims map from an identity value, using
+// reflection to avoid an import cycle with the s3api identity type.
+func identityClaimsMap(val reflect.Value) map[string]interface{} {
+	claimsField := val.FieldByName("Claims")
+	if !claimsField.IsValid() || claimsField.Kind() != reflect.Map || claimsField.IsNil() || claimsField.Type().Key().Kind() != reflect.String {
+		return nil
+	}
+	claims, ok := claimsField.Interface().(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	return claims
+}
+
+func claimString(claims map[string]interface{}, key string) string {
+	v, ok := claims[key]
+	if !ok || v == nil {
+		return ""
+	}
+	str, _ := v.(string)
+	return str
+}
+
+// trustedIssuers returns the OIDC issuers that re-anchor legacy owner checks in
+// checkPermission: those the auth layer asserted into a bearer token's claims,
+// else, for a federated STS session, the configured set.
+func (h *S3TablesHandler) trustedIssuers(r *http.Request) []string {
+	claims := requestClaims(r)
+	if _, asserted := claims["seaweed:oidc-issuers"]; asserted {
+		return strings.Fields(claimString(claims, "seaweed:oidc-issuers"))
+	}
+	if h.oidcIssuers != nil && sts.IsParentUserID(claimString(claims, "aws:userid")) {
+		return h.oidcIssuers(r.Context())
+	}
+	return nil
+}
+
+// callerSubject returns the OIDC subject in the request identity's claims.
+func callerSubject(r *http.Request) string {
+	return claimString(requestClaims(r), "sub")
+}
+
+func requestClaims(r *http.Request) map[string]interface{} {
+	identityRaw := s3_constants.GetIdentityFromContext(r)
+	if identityRaw == nil {
+		return nil
+	}
+	val := reflect.ValueOf(identityRaw)
+	if val.Kind() == reflect.Ptr {
+		val = val.Elem()
+	}
+	if val.Kind() != reflect.Struct {
+		return nil
+	}
+	return identityClaimsMap(val)
 }
 
 // normalizePrincipalID collapses ARN and identity strings to a key that is stable within a single account.
@@ -347,15 +492,15 @@ func (h *S3TablesHandler) readRequestBody(r *http.Request, v interface{}) error 
 	defer r.Body.Close()
 
 	// Limit request body size to prevent unbounded reads
-	limitedReader := io.LimitReader(r.Body, maxRequestBodySize+1)
+	limitedReader := io.LimitReader(r.Body, MaxRequestBodySize+1)
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
 		return fmt.Errorf("failed to read request body: %w", err)
 	}
 
 	// Check if body exceeds size limit
-	if len(body) > maxRequestBodySize {
-		return fmt.Errorf("request body too large: exceeds maximum size of %d bytes", maxRequestBodySize)
+	if len(body) > MaxRequestBodySize {
+		return fmt.Errorf("request body too large: exceeds maximum size of %d bytes", MaxRequestBodySize)
 	}
 
 	if len(body) == 0 {
@@ -417,13 +562,87 @@ func isAuthError(err error) bool {
 	return errors.As(err, &authErr) || errors.Is(err, ErrAccessDenied)
 }
 
-func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {
-	data, err := h.getExtendedAttribute(ctx, client, path, ExtendedKeyTags)
-	if err != nil {
-		if errors.Is(err, ErrAttributeNotFound) {
-			return nil, nil
+// authorizeAbsentTarget reports whether the caller may learn the target
+// resolved to nothing, so a caller without a grant gets the same response a
+// denied existing target would give. The bucket named by the target still
+// applies whatever metadata and policy load; with nothing readable to
+// evaluate, only an identity-level grant on the operation, the admin, or a
+// default-allow deployment passes.
+func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string) bool {
+	principal := h.getAccountID(r)
+	if principal == "" {
+		return false
+	}
+
+	var bucketOwner, bucketPolicy string
+	var bucketTags map[string]string
+	if bucketName != "" {
+		bucketPath := GetTableBucketPath(bucketName)
+		_ = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			if data, err := h.getExtendedAttribute(r.Context(), client, bucketPath, ExtendedKeyMetadata); err == nil {
+				var meta tableBucketMetadata
+				if json.Unmarshal(data, &meta) == nil {
+					bucketOwner = meta.OwnerAccountID
+				}
+			}
+			if policy, err := h.readPolicy(r, client, bucketPath); err == nil {
+				bucketPolicy = policy
+			}
+			bucketTags, _ = h.readTags(r.Context(), client, bucketPath)
+			return nil
+		})
+	}
+
+	bucketARN := h.generateTableBucketARN(bucketOwner, bucketName)
+	// Judge the target by the canonical ARN the surviving bucket resolves to:
+	// the request ARN's account and region are the caller's to choose and must
+	// not decide whether a policy Deny applies.
+	canonicalARN := resourceARN
+	if bucketOwner != "" {
+		if name != "" {
+			canonicalARN = h.generateTableARN(bucketOwner, bucketName, namespace+"/"+name)
+		} else {
+			canonicalARN = bucketARN
 		}
+	}
+	ctx := &PolicyContext{
+		TrustedIssuers:   h.trustedIssuers(r),
+		Subject:          callerSubject(r),
+		IsLocalAccountID: h.localAccountIDs,
+		TableBucketName:  bucketName,
+		Namespace:        namespace,
+		TableName:        name,
+		TableBucketTags:  bucketTags,
+		IdentityActions:  getIdentityActions(r),
+		DefaultAllow:     h.defaultAllowFor(r),
+	}
+	if canonicalARN == bucketARN {
+		ctx.ResourceTags = bucketTags
+	}
+	if resourceARN != "" &&
+		matchesDenyStatement(operation, principal, bucketPolicy, canonicalARN, ctx) {
+		return false
+	}
+	if CheckTableOrBucketPermission(operation, principal, "", "", canonicalARN,
+		bucketOwner, bucketPolicy, bucketARN, ctx) {
+		return true
+	}
+	return bucketOwner == "" && checkPermission(operation, principal, "", "", resourceARN, ctx)
+}
+
+func (h *S3TablesHandler) readTags(ctx context.Context, client filer_pb.SeaweedFilerClient, path string) (map[string]string, error) {
+	entry, err := h.lookupEntry(ctx, client, path)
+	if err != nil {
 		return nil, err
+	}
+	return tagsFromEntry(entry)
+}
+
+// tagsFromEntry is readTags on an entry already looked up.
+func tagsFromEntry(entry *filer_pb.Entry) (map[string]string, error) {
+	data, err := extendedAttr(entry, ExtendedKeyTags)
+	if err != nil {
+		return nil, nil
 	}
 	tags := make(map[string]string)
 	if err := json.Unmarshal(data, &tags); err != nil {

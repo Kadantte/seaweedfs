@@ -16,8 +16,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	v4 "github.com/aws/aws-sdk-go/aws/signer/v4"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -268,7 +271,7 @@ func preSignV4(iam *IdentityAccessManagement, req *http.Request, accessKey, secr
 	extractedSignedHeaders["host"] = []string{req.Host}
 
 	// Get canonical request
-	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, hashedPayload, req.URL.RawQuery, req.URL.Path, req.Method)
+	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, hashedPayload, req.URL.RawQuery, req.URL.Path, req.Method, signV4TrimAll)
 
 	// Get string to sign
 	stringToSign := getStringToSign(canonicalRequest, now, scope)
@@ -302,6 +305,14 @@ func newTestIAM() *IdentityAccessManagement {
 	return iam
 }
 
+// newTestIAMWithTrustedProxy returns a test IAM that trusts the proxy peer
+// (10.0.0.1) used by the forwarded-header tests.
+func newTestIAMWithTrustedProxy() *IdentityAccessManagement {
+	iam := newTestIAM()
+	iam.SetTrustedProxies(policy_engine.NewTrustedProxies([]string{"10.0.0.1"}))
+	return iam
+}
+
 // Test X-Forwarded-Prefix support for reverse proxy scenarios
 func TestSignatureV4WithForwardedPrefix(t *testing.T) {
 	tests := []struct {
@@ -323,7 +334,7 @@ func TestSignatureV4WithForwardedPrefix(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			iam := newTestIAM()
+			iam := newTestIAMWithTrustedProxy()
 
 			// Create a request with X-Forwarded-Prefix header
 			r, err := newTestRequest("GET", "https://example.com/test-bucket/test-object", 0, nil)
@@ -340,6 +351,7 @@ func TestSignatureV4WithForwardedPrefix(t *testing.T) {
 			r.Header.Set("X-Forwarded-Prefix", tt.forwardedPrefix)
 			r.Header.Set("Host", "example.com")
 			r.Header.Set("X-Forwarded-Host", "example.com")
+			r.RemoteAddr = "10.0.0.1:1234"
 
 			// Sign the request with the expected normalized path
 			signV4WithPath(r, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", tt.expectedPath)
@@ -391,7 +403,7 @@ func TestSignatureV4WithForwardedPrefixTrailingSlash(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			iam := newTestIAM()
+			iam := newTestIAMWithTrustedProxy()
 
 			// Create a request with the URL path that has a trailing slash
 			r, err := newTestRequest("GET", "https://example.com"+tt.urlPath, 0, nil)
@@ -405,6 +417,7 @@ func TestSignatureV4WithForwardedPrefixTrailingSlash(t *testing.T) {
 			r.Header.Set("X-Forwarded-Prefix", tt.forwardedPrefix)
 			r.Header.Set("Host", "example.com")
 			r.Header.Set("X-Forwarded-Host", "example.com")
+			r.RemoteAddr = "10.0.0.1:1234"
 
 			// Sign the request with the full path including the trailing slash
 			// This simulates what S3 SDK does for listObjects operations
@@ -826,7 +839,7 @@ func TestPresignedSignatureV4WithForwardedPrefix(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			iam := newTestIAM()
+			iam := newTestIAMWithTrustedProxy()
 
 			// Create a presigned request that simulates reverse proxy scenario:
 			// 1. Client generates presigned URL with prefixed path
@@ -859,6 +872,7 @@ func TestPresignedSignatureV4WithForwardedPrefix(t *testing.T) {
 			r.Header.Set("X-Forwarded-Prefix", tt.forwardedPrefix)
 			r.Header.Set("Host", "example.com")
 			r.Header.Set("X-Forwarded-Host", "example.com")
+			r.RemoteAddr = "10.0.0.1:1234"
 
 			// Test presigned signature verification
 			_, _, errCode := iam.doesPresignedSignatureMatch(r)
@@ -900,7 +914,7 @@ func TestPresignedSignatureV4WithForwardedPrefixTrailingSlash(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			iam := newTestIAM()
+			iam := newTestIAMWithTrustedProxy()
 
 			// Create a presigned request that simulates reverse proxy scenario with trailing slashes:
 			// 1. Client generates presigned URL with prefixed path including trailing slash
@@ -927,6 +941,7 @@ func TestPresignedSignatureV4WithForwardedPrefixTrailingSlash(t *testing.T) {
 			r.Header.Set("X-Forwarded-Prefix", tt.forwardedPrefix)
 			r.Header.Set("Host", "example.com")
 			r.Header.Set("X-Forwarded-Host", "example.com")
+			r.RemoteAddr = "10.0.0.1:1234"
 
 			// Test presigned signature verification - this should succeed with trailing slashes
 			_, _, errCode := iam.doesPresignedSignatureMatch(r)
@@ -936,6 +951,53 @@ func TestPresignedSignatureV4WithForwardedPrefixTrailingSlash(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A presigned URL holder may replay the signed query against a different
+// request path and claim the skipped part via X-Forwarded-Prefix. The header
+// is only meaningful when the direct peer is a configured trusted proxy.
+func TestPresignedSignatureV4ForwardedPrefixPeerTrust(t *testing.T) {
+	const proxyIP = "10.0.0.1"
+
+	newRetargetedRequest := func(t *testing.T) *http.Request {
+		// Sign over the full external path, as a client of the reverse proxy would.
+		r, err := newTestRequest("GET", "https://example.com/shared/tenanta/report.txt", 0, nil)
+		if err != nil {
+			t.Fatalf("Failed to create test request: %v", err)
+		}
+		if err = preSignV4WithPath(newTestIAM(), r, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", 3600, "/shared/tenanta/report.txt"); err != nil {
+			t.Fatalf("Failed to presign request: %v", err)
+		}
+
+		// Replay the same query string at a suffix path, supplying the
+		// skipped segment as the forwarded prefix.
+		r.URL.Path = "/tenanta/report.txt"
+		r = mux.SetURLVars(r, map[string]string{
+			"bucket": "tenanta",
+			"object": "report.txt",
+		})
+		r.Header.Set("X-Forwarded-Prefix", "/shared")
+		r.Header.Set("Host", "example.com")
+		r.RemoteAddr = proxyIP + ":54321"
+		return r
+	}
+
+	t.Run("untrusted peer", func(t *testing.T) {
+		iam := newTestIAM()
+		_, _, errCode := iam.doesPresignedSignatureMatch(newRetargetedRequest(t))
+		if errCode != s3err.ErrSignatureDoesNotMatch {
+			t.Errorf("Expected ErrSignatureDoesNotMatch for untrusted peer, got: %v (code: %d)", errCode, int(errCode))
+		}
+	})
+
+	t.Run("trusted proxy", func(t *testing.T) {
+		iam := newTestIAM()
+		iam.SetTrustedProxies(policy_engine.NewTrustedProxies([]string{proxyIP}))
+		_, _, errCode := iam.doesPresignedSignatureMatch(newRetargetedRequest(t))
+		if errCode != s3err.ErrNone {
+			t.Errorf("Expected successful presigned signature validation from trusted proxy, got: %v (code: %d)", errCode, int(errCode))
+		}
+	})
 }
 
 // preSignV4WithPath adds presigned URL parameters to the request with a custom path
@@ -971,7 +1033,7 @@ func preSignV4WithPath(iam *IdentityAccessManagement, req *http.Request, accessK
 	extractedSignedHeaders["host"] = []string{extractHostHeader(req, "")}
 
 	// Get canonical request with custom path
-	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, hashedPayload, req.URL.RawQuery, urlPath, req.Method)
+	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, hashedPayload, req.URL.RawQuery, urlPath, req.Method, signV4TrimAll)
 
 	// Get string to sign
 	stringToSign := getStringToSign(canonicalRequest, now, scope)
@@ -1014,7 +1076,7 @@ func signV4WithPath(req *http.Request, accessKey, secretKey, urlPath string) {
 	hashedPayload := getContentSha256Cksum(req)
 
 	// Get canonical request with custom path
-	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, hashedPayload, req.URL.RawQuery, urlPath, req.Method)
+	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, hashedPayload, req.URL.RawQuery, urlPath, req.Method, signV4TrimAll)
 
 	// Get string to sign
 	stringToSign := getStringToSign(canonicalRequest, now, scope)
@@ -1760,18 +1822,10 @@ func TestIAMLargeBodySecurityLimit(t *testing.T) {
 		", SignedHeaders=content-type;host;x-amz-date, Signature=dummysignature"
 	req.Header.Set("Authorization", authHeader)
 
-	// The function should complete successfully but limit the body to 10 MiB
 	identity, _, errCode := iam.doesSignatureMatch(req)
 
-	// Should get signature mismatch (dummy signature) but not internal error
-	assert.Equal(t, s3err.ErrSignatureDoesNotMatch, errCode)
+	assert.Equal(t, s3err.ErrEntityTooLarge, errCode)
 	assert.Nil(t, identity)
-
-	// Verify the body was truncated to the limit (10 MiB)
-	bodyBytes, err := io.ReadAll(req.Body)
-	assert.NoError(t, err)
-	assert.Equal(t, 10*(1<<20), len(bodyBytes))                         // Should be exactly 10 MiB
-	assert.Equal(t, strings.Repeat("A", 10*(1<<20)), string(bodyBytes)) // All As, but truncated
 }
 
 // Test the streaming hash implementation directly
@@ -1862,30 +1916,65 @@ func TestStreamingVsNonStreamingConsistency(t *testing.T) {
 	}
 }
 
-// Test streaming with size limit enforcement
 func TestStreamingWithSizeLimit(t *testing.T) {
-	// Create a payload larger than the limit
-	largePayload := strings.Repeat("A", 11*(1<<20)) // 11 MiB
-
-	req, err := http.NewRequest("POST", "http://localhost:8111/", strings.NewReader(largePayload))
+	exact := strings.Repeat("A", 1<<20)
+	req, err := http.NewRequest("POST", "http://localhost:8111/", strings.NewReader(exact))
 	assert.NoError(t, err)
-
-	// Stream with the limit
-	hash, err := streamHashRequestBody(req, iamRequestBodyLimit)
+	hash, err := streamHashRequestBody(req, 1<<20)
 	assert.NoError(t, err)
+	assert.Equal(t, getSHA256Hash([]byte(exact)), hash)
 
-	// Verify the hash is computed for the truncated content (10 MiB)
-	truncatedPayload := strings.Repeat("A", 10*(1<<20))
-	expectedHash := sha256.Sum256([]byte(truncatedPayload))
-	expectedHashStr := hex.EncodeToString(expectedHash[:])
-
-	assert.Equal(t, expectedHashStr, hash)
-
-	// Verify the body was truncated
-	bodyBytes, err := io.ReadAll(req.Body)
+	req, err = http.NewRequest("POST", "http://localhost:8111/", strings.NewReader(exact+"A"))
 	assert.NoError(t, err)
-	assert.Equal(t, 10*(1<<20), len(bodyBytes))
-	assert.Equal(t, truncatedPayload, string(bodyBytes))
+	_, err = streamHashRequestBody(req, 1<<20)
+	assert.ErrorIs(t, err, errRequestBodyTooLarge)
+}
+
+func TestNonS3BodyHashLimitFollowsRoute(t *testing.T) {
+	iam := &IdentityAccessManagement{}
+	assert.NoError(t, iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{
+			Name:        "vec",
+			Credentials: []*iam_pb.Credential{{AccessKey: "vec_key", SecretKey: "vec_secret"}},
+			Actions:     []string{"Admin"},
+		}},
+	}))
+	signer := v4.NewSigner(credentials.NewStaticCredentials("vec_key", "vec_secret", ""))
+
+	vectorsRoute := int64(s3_constants.S3VectorsMaxRequestBodyBytes)
+	for _, tc := range []struct {
+		service    string
+		routeLimit int64
+		size       int
+		want       s3err.ErrorCode
+	}{
+		{"s3vectors", vectorsRoute, 20 << 20, s3err.ErrNone},
+		{"s3vectors", vectorsRoute, s3_constants.S3VectorsMaxRequestBodyBytes, s3err.ErrNone},
+		{"s3vectors", vectorsRoute, s3_constants.S3VectorsMaxRequestBodyBytes + 1, s3err.ErrEntityTooLarge},
+		// An s3vectors scope alone, on another route, keeps the 10 MiB limit.
+		{"s3vectors", 0, iamRequestBodyLimit + 1, s3err.ErrEntityTooLarge},
+		{"iam", 0, iamRequestBodyLimit + 1, s3err.ErrEntityTooLarge},
+	} {
+		t.Run(fmt.Sprintf("%s_route%d_%d", tc.service, tc.routeLimit, tc.size), func(t *testing.T) {
+			body := strings.Repeat("v", tc.size)
+			req, err := http.NewRequest("POST", "http://localhost:8333/PutVectors", strings.NewReader(body))
+			assert.NoError(t, err)
+			if tc.routeLimit > 0 {
+				req = req.WithContext(s3_constants.SetRequestBodyLimitInContext(req.Context(), tc.routeLimit))
+			}
+			_, err = signer.Sign(req, strings.NewReader(body), tc.service, "us-east-1", time.Now())
+			assert.NoError(t, err)
+
+			identity, _, errCode := iam.doesSignatureMatch(req)
+			assert.Equal(t, tc.want, errCode)
+			if tc.want == s3err.ErrNone {
+				assert.Equal(t, "vec", identity.Name)
+				got, err := io.ReadAll(req.Body)
+				assert.NoError(t, err)
+				assert.Equal(t, len(body), len(got))
+			}
+		})
+	}
 }
 
 // Benchmark streaming vs non-streaming memory usage
@@ -1910,4 +1999,133 @@ func BenchmarkStreamingVsNonStreaming(b *testing.B) {
 			sha256.Sum256([]byte(payload))
 		}
 	})
+}
+
+func TestBucketFromVirtualHost(t *testing.T) {
+	tests := []struct {
+		host       string
+		domain     string
+		wantBucket string
+		wantOk     bool
+	}{
+		{"alpha-bkt.s3.test", "s3.test", "alpha-bkt", true},
+		{"alpha-bkt.s3.test:8333", "s3.test", "alpha-bkt", true},
+		{"alpha-bkt.S3.TEST", "s3.test", "alpha-bkt", true},
+		{"s3.test", "s3.test", "", false},
+		{"example.com", "s3.test", "", false},
+		{"alpha-bkt.s3.test", "", "", false},
+		{"alpha-bkt.s3.test", "s3.test,develop.s3.test", "alpha-bkt", true},
+		{"bucket.develop.s3.test", "s3.test,develop.s3.test", "bucket.develop", true},
+		{"develop.s3.test", "s3.test,develop.s3.test", "", false},
+		{"alpha-bkt.s3.test:8333", "s3.test:8333", "alpha-bkt", true},
+		{"alpha-bkt.s3.test", "s3.test:8333", "", false},
+		{"alpha-bkt.s3.test:9000", "s3.test:8333", "", false},
+		{"s3.test:8333", "s3.test:8333", "", false},
+		{"develop.s3.test:8333", "s3.test:8333,develop.s3.test:8333", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.host, func(t *testing.T) {
+			bucket, ok := bucketFromVirtualHost(tt.host, tt.domain)
+			if bucket != tt.wantBucket || ok != tt.wantOk {
+				t.Errorf("bucketFromVirtualHost(%q, %q) = (%q, %v), want (%q, %v)",
+					tt.host, tt.domain, bucket, ok, tt.wantBucket, tt.wantOk)
+			}
+		})
+	}
+}
+
+func newVirtualHostTestIAM(domain string) *IdentityAccessManagement {
+	iam := &IdentityAccessManagement{
+		domain:       domain,
+		hashes:       make(map[string]*sync.Pool),
+		hashCounters: make(map[string]*int32),
+	}
+	_ = iam.loadS3ApiConfiguration(&iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{
+				Name: "someone",
+				Credentials: []*iam_pb.Credential{
+					{AccessKey: "access_key_1", SecretKey: "secret_key_1"},
+				},
+				Actions: []string{"Read", "Write"},
+			},
+		},
+	})
+	return iam
+}
+
+func TestPresignedVirtualHostRetargetRejected(t *testing.T) {
+	iam := newVirtualHostTestIAM("s3.test")
+
+	r, err := newTestRequest("GET", "http://alpha-bkt.s3.test/shared.txt", 0, nil)
+	if err != nil {
+		t.Fatalf("Failed to create test request: %v", err)
+	}
+	r.Header.Set("Host", "alpha-bkt.s3.test")
+
+	if err := preSignV4WithPath(iam, r, "access_key_1", "secret_key_1", 3600, r.URL.Path); err != nil {
+		t.Fatalf("Failed to presign request: %v", err)
+	}
+
+	r.Host = "beta-bkt.s3.test"
+	r.Header.Set("X-Forwarded-Host", "alpha-bkt.s3.test")
+
+	r = mux.SetURLVars(r, map[string]string{
+		"bucket": "beta-bkt",
+		"object": "shared.txt",
+	})
+
+	_, _, errCode := iam.doesPresignedSignatureMatch(r)
+	if errCode != s3err.ErrAccessDenied {
+		t.Errorf("Expected ErrAccessDenied for retargeted presigned URL, got: %v (code: %d)", errCode, int(errCode))
+	}
+}
+
+func TestSignedVirtualHostRetargetRejected(t *testing.T) {
+	iam := newVirtualHostTestIAM("s3.test")
+
+	r, err := newTestRequest("GET", "http://alpha-bkt.s3.test/shared.txt", 0, nil)
+	if err != nil {
+		t.Fatalf("Failed to create test request: %v", err)
+	}
+	r.Header.Set("Host", "alpha-bkt.s3.test")
+
+	signV4WithPath(r, "access_key_1", "secret_key_1", r.URL.Path)
+
+	r.Host = "beta-bkt.s3.test"
+	r.Header.Set("X-Forwarded-Host", "alpha-bkt.s3.test")
+
+	r = mux.SetURLVars(r, map[string]string{
+		"bucket": "beta-bkt",
+		"object": "shared.txt",
+	})
+
+	_, _, errCode := iam.doesSignatureMatch(r)
+	if errCode != s3err.ErrAccessDenied {
+		t.Errorf("Expected ErrAccessDenied for retargeted signed URL, got: %v (code: %d)", errCode, int(errCode))
+	}
+}
+
+func TestPresignedVirtualHostNoRetarget(t *testing.T) {
+	iam := newVirtualHostTestIAM("s3.test")
+
+	r, err := newTestRequest("GET", "http://alpha-bkt.s3.test/shared.txt", 0, nil)
+	if err != nil {
+		t.Fatalf("Failed to create test request: %v", err)
+	}
+	r.Header.Set("Host", "alpha-bkt.s3.test")
+
+	if err := preSignV4WithPath(iam, r, "access_key_1", "secret_key_1", 3600, r.URL.Path); err != nil {
+		t.Fatalf("Failed to presign request: %v", err)
+	}
+
+	r = mux.SetURLVars(r, map[string]string{
+		"bucket": "alpha-bkt",
+		"object": "shared.txt",
+	})
+
+	_, _, errCode := iam.doesPresignedSignatureMatch(r)
+	if errCode != s3err.ErrNone {
+		t.Errorf("Expected successful presigned signature validation, got: %v (code: %d)", errCode, int(errCode))
+	}
 }

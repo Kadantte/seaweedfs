@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // Access key status constants
@@ -25,11 +26,14 @@ type AdminData struct {
 	TotalVolumes      int                 `json:"total_volumes"`
 	TotalChunks       int64               `json:"total_chunks"`
 	TotalSize         int64               `json:"total_size"`
+	DiskUsage         int64               `json:"disk_usage"`
+	DiskCapacity      int64               `json:"disk_capacity"`
 	VolumeSizeLimitMB uint64              `json:"volume_size_limit_mb"`
 	MasterNodes       []MasterNode        `json:"master_nodes"`
 	VolumeServers     []VolumeServer      `json:"volume_servers"`
 	FilerNodes        []FilerNode         `json:"filer_nodes"`
 	MessageBrokers    []MessageBrokerNode `json:"message_brokers"`
+	VectorNodes       []VectorNode        `json:"vector_nodes"`
 	S3Nodes           []S3Node            `json:"s3_nodes"`
 	DataCenters       []DataCenter        `json:"datacenters"`
 	LastUpdated       time.Time           `json:"last_updated"`
@@ -48,6 +52,13 @@ type AdminData struct {
 	// TierStats breaks volumes and EC shards down by storage tier: local
 	// disk types plus one entry per remote storage holding tiered volumes.
 	TierStats []TierStats `json:"tier_stats"`
+
+	// VersionSummary reports whether all cluster nodes run the same binary
+	// version, so the dashboard can warn about partially upgraded clusters.
+	VersionSummary ClusterVersionSummary `json:"version_summary"`
+
+	UnderReplicatedVolumes int `json:"under_replicated_volumes"`
+	MisplacedVolumes       int `json:"misplaced_volumes"`
 }
 
 // Object Store Users management structures
@@ -113,10 +124,39 @@ type UserDetails struct {
 	Groups      []string        `json:"groups"`
 }
 
+// RoleReadOnly is the session role assigned to read-only (view-only) admin
+// accounts. It matches the value stored by HandleLogin when the read-only
+// credentials are used.
+const RoleReadOnly = "readonly"
+
+// IsReadOnlyRole reports whether the given admin session role grants only
+// view-only access. Any other role (admin, or the empty role used when auth
+// is disabled) is treated as non-read-only.
+func IsReadOnlyRole(role string) bool {
+	return role == RoleReadOnly
+}
+
+// RedactSecretKey clears the plaintext S3 secret key from an object-store
+// user record. The access key (a public identifier) is retained so the
+// identity can still be listed; only the reusable secret is removed.
+func (u *ObjectStoreUser) RedactSecretKey() {
+	u.SecretKey = ""
+}
+
+// RedactSecretKeys clears the plaintext S3 secret keys from a user's access
+// key records. Access key identifiers are retained so the set of keys remains
+// visible; only the reusable secrets are removed.
+func (d *UserDetails) RedactSecretKeys() {
+	for i := range d.AccessKeys {
+		d.AccessKeys[i].SecretKey = ""
+	}
+}
+
 type FilerNode struct {
 	Address     string    `json:"address"`
 	DataCenter  string    `json:"datacenter"`
 	Rack        string    `json:"rack"`
+	Version     string    `json:"version"`
 	LastUpdated time.Time `json:"last_updated"`
 }
 
@@ -124,12 +164,14 @@ type MessageBrokerNode struct {
 	Address     string    `json:"address"`
 	DataCenter  string    `json:"datacenter"`
 	Rack        string    `json:"rack"`
+	Version     string    `json:"version"`
 	LastUpdated time.Time `json:"last_updated"`
 }
 
 type S3Node struct {
 	Address     string    `json:"address"`
 	DataCenter  string    `json:"datacenter"`
+	Version     string    `json:"version"`
 	LastUpdated time.Time `json:"last_updated"`
 }
 
@@ -205,12 +247,15 @@ func (s *AdminServer) GetAdminData(username string) (AdminData, error) {
 		TotalVolumes:      topology.TotalVolumes,
 		TotalChunks:       topology.TotalChunks,
 		TotalSize:         topology.TotalSize,
+		DiskUsage:         topology.DiskUsage,
+		DiskCapacity:      topology.DiskCapacity,
 		VolumeSizeLimitMB: volumeSizeLimitMB,
 		MasterNodes:       masterNodes,
 		VolumeServers:     volumeServersData.VolumeServers,
 		FilerNodes:        filerNodes,
 		MessageBrokers:    messageBrokers,
 		S3Nodes:           s3Nodes,
+		VectorNodes:       s.getVectorNodesStatus(context.Background()).Engines,
 		DataCenters:       topology.DataCenters,
 		LastUpdated:       topology.UpdatedAt,
 		TotalEcVolumes:    totalEcVolumes,
@@ -218,6 +263,10 @@ func (s *AdminServer) GetAdminData(username string) (AdminData, error) {
 		TotalMountClients: totalMountClients,
 		Trends:            s.GetDashboardTrends(),
 		TierStats:         topology.TierStats,
+		VersionSummary:    buildClusterVersionSummary(volumeServersData.VolumeServers, filerNodes, s3Nodes, messageBrokers),
+
+		UnderReplicatedVolumes: topology.UnderReplicatedVolumes,
+		MisplacedVolumes:       topology.MisplacedVolumes,
 	}
 
 	return adminData, nil
@@ -248,13 +297,24 @@ func (s *AdminServer) ShowOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, topology)
 }
 
+// raftMasterHttpAddress returns a raft member's HTTP address. Members are
+// named after their master address, while the raft address only carries the
+// gRPC port, which is not always the HTTP port + 10000.
+func raftMasterHttpAddress(server *master_pb.RaftListClusterServersResponse_ClusterServers) string {
+	httpAddress := pb.ServerAddress(server.Id).ToHttpAddress()
+	if _, port, err := util.ParseHostPort(httpAddress); err == nil && port > 0 && port < 65536 {
+		return httpAddress
+	}
+	return pb.GrpcAddressToServerAddress(server.Address)
+}
+
 // getMasterNodesStatus returns the full set of master nodes in the cluster.
 // It prefers the authoritative raft membership (RaftListClusterServers) and
 // falls back to the currently-connected master if the raft call fails, so the
 // dashboard never shows an empty list.
 func (s *AdminServer) getMasterNodesStatus() []MasterNode {
 	masterMap := make(map[string]MasterNode)
-	raftCallSucceeded := false
+	raftReturnedEmpty := false
 
 	err := s.WithMasterClient(func(client master_pb.SeaweedClient) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -263,16 +323,19 @@ func (s *AdminServer) getMasterNodesStatus() []MasterNode {
 		if err != nil {
 			return err
 		}
-		raftCallSucceeded = true
+		raftReturnedEmpty = len(resp.ClusterServers) == 0
 		for _, server := range resp.ClusterServers {
-			// pb.GrpcAddressToServerAddress calls glog.Fatalf on a parse
-			// error, so pre-validate the raft address with net.SplitHostPort
-			// and skip malformed entries instead of taking the process down.
+			// Skip malformed raft addresses instead of letting an
+			// unconvertible value into masterMap.
 			if _, _, splitErr := net.SplitHostPort(server.Address); splitErr != nil {
 				glog.Warningf("skip master with invalid raft address %q: %v", server.Address, splitErr)
 				continue
 			}
-			httpAddress := pb.GrpcAddressToServerAddress(server.Address)
+			httpAddress := raftMasterHttpAddress(server)
+			if httpAddress == "" {
+				glog.Warningf("skip master with invalid raft address %q", server.Address)
+				continue
+			}
 			masterMap[httpAddress] = MasterNode{
 				Address:  httpAddress,
 				IsLeader: server.IsLeader,
@@ -292,10 +355,11 @@ func (s *AdminServer) getMasterNodesStatus() []MasterNode {
 			addr := pb.ServerAddress(currentMaster).ToHttpAddress()
 			// A successful empty raft response means raft is not initialized
 			// (standalone/non-raft cluster); the only master IS the leader.
-			// A failed RPC means connectivity issue; do not claim leadership.
+			// A failed RPC or a nonempty response whose entries were all
+			// rejected must not claim leadership.
 			masterMap[addr] = MasterNode{
 				Address:  addr,
-				IsLeader: raftCallSucceeded,
+				IsLeader: raftReturnedEmpty,
 			}
 		}
 	}
@@ -327,6 +391,7 @@ func (s *AdminServer) getFilerNodesStatus() []FilerNode {
 				Address:     pb.ServerAddress(node.Address).ToHttpAddress(),
 				DataCenter:  node.DataCenter,
 				Rack:        node.Rack,
+				Version:     node.Version,
 				LastUpdated: time.Now(),
 			})
 		}
@@ -366,6 +431,7 @@ func (s *AdminServer) getMessageBrokerNodesStatus() []MessageBrokerNode {
 				Address:     node.Address,
 				DataCenter:  node.DataCenter,
 				Rack:        node.Rack,
+				Version:     node.Version,
 				LastUpdated: time.Now(),
 			})
 		}
@@ -404,6 +470,7 @@ func (s *AdminServer) getS3NodesStatus() []S3Node {
 			s3Nodes = append(s3Nodes, S3Node{
 				Address:     pb.ServerAddress(node.Address).ToHttpAddress(),
 				DataCenter:  node.DataCenter,
+				Version:     node.Version,
 				LastUpdated: time.Now(),
 			})
 		}

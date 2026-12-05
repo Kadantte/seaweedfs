@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
-use tokio::sync::{mpsc, Semaphore};
+use anyhow::{Context, Result, anyhow};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 use tracing::{info, warn};
@@ -10,11 +10,11 @@ use tracing::{info, warn};
 use crate::config::WorkerOptions;
 use crate::metrics::Metrics;
 use crate::pb::{
+    ConfigSchemaResponse, ExecuteJobRequest, JobCompleted, ObjectPreviewResponse, PreviewRow,
+    RequestObjectPreview, RunDetectionRequest, RunningWork, WorkerHeartbeat, WorkerHello,
     admin_to_worker_message::Body as AdminBody,
     plugin_control_service_client::PluginControlServiceClient,
-    worker_to_admin_message::Body as WorkerBody, ConfigSchemaResponse, ExecuteJobRequest,
-    JobCompleted, ObjectPreviewResponse, PreviewRow, RequestObjectPreview, RunDetectionRequest,
-    RunningWork, WorkerHeartbeat, WorkerHello,
+    worker_to_admin_message::Body as WorkerBody,
 };
 use crate::registry::Registry;
 use crate::senders::{MeteredSender, StreamSender};
@@ -176,10 +176,19 @@ async fn serve_once(
         metadata: Default::default(),
     }))?;
 
-    let mut inbound = client
-        .worker_stream(UnboundedReceiverStream::new(rx))
-        .await?
-        .into_inner();
+    let mut request = tonic::Request::new(UnboundedReceiverStream::new(rx));
+    if let Some(token) = crate::token::admin_token(
+        options.signing_key.as_deref().unwrap_or("").as_bytes(),
+        options.signing_key_expires_after_seconds,
+    ) {
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}")
+                .parse()
+                .context("minted admin token is not valid metadata")?,
+        );
+    }
+    let mut inbound = client.worker_stream(request).await?.into_inner();
 
     let heartbeat = spawn_heartbeat(
         sender.clone(),
@@ -279,6 +288,7 @@ fn spawn_preview(
 ) {
     tokio::spawn(async move {
         let limit = request.row_limit.max(1) as usize;
+        registry.observe(request.cluster_context.as_ref()).await;
         let response = match registry.preview_provider(&request.format) {
             None => ObjectPreviewResponse {
                 request_id,
@@ -367,6 +377,7 @@ fn spawn_detection(
         // Held until the sweep finishes, so the worker keeps to the capacity it
         // advertised and the heartbeat reports the truth while it works.
         let _permit = slots.detection.acquire().await;
+        registry.observe(request.cluster_context.as_ref()).await;
         let metered = MeteredSender::new(&sender);
         let started = Instant::now();
         let outcome = handler.detect(&request, &metered).await;
@@ -379,6 +390,8 @@ fn spawn_detection(
                     success: false,
                     error_message: format!("{err:#}"),
                     total_proposals: 0,
+                    skipped_reason: String::new(),
+                    eligible_after: None,
                 },
             ));
             "failed"
@@ -418,6 +431,7 @@ fn spawn_execution(
         let Some(handler) = registry.get(&job_type) else {
             return;
         };
+        registry.observe(request.cluster_context.as_ref()).await;
         let metered = MeteredSender::new(&sender);
         let started = Instant::now();
         let outcome = handler.execute(&request, &metered).await;

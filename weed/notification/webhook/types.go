@@ -3,9 +3,8 @@ package webhook
 import (
 	"fmt"
 	"net/url"
-	"slices"
-	"strconv"
 
+	"github.com/seaweedfs/seaweedfs/weed/notification"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -20,28 +19,15 @@ const (
 type eventType string
 
 const (
-	eventTypeCreate eventType = "create"
-	eventTypeDelete eventType = "delete"
-	eventTypeUpdate eventType = "update"
-	eventTypeRename eventType = "rename"
+	eventTypeCreate = eventType(notification.EventTypeCreate)
+	eventTypeDelete = eventType(notification.EventTypeDelete)
+	eventTypeUpdate = eventType(notification.EventTypeUpdate)
+	eventTypeRename = eventType(notification.EventTypeRename)
 )
 
 func (e eventType) valid() bool {
-	return slices.Contains([]eventType{
-		eventTypeCreate,
-		eventTypeDelete,
-		eventTypeUpdate,
-		eventTypeRename,
-	},
-		e,
-	)
+	return notification.ValidEventType(string(e))
 }
-
-var (
-	pubSubHandlerNameTemplate = func(n int) string {
-		return "webhook_handler_" + strconv.Itoa(n)
-	}
-)
 
 type client interface {
 	sendMessage(message *webhookMessage) error
@@ -64,7 +50,7 @@ func newWebhookMessage(key string, message proto.Message) *webhookMessage {
 	return &webhookMessage{
 		Key:          key,
 		EventType:    eventType,
-		Notification: notification,
+		Notification: filer_pb.ScrubEventCipherKeys(notification),
 	}
 }
 
@@ -83,10 +69,8 @@ type config struct {
 	pathPrefixes []string
 }
 
-func newConfigWithDefaults(configuration util.Configuration, prefix string) *config {
-	c := &config{
-		endpoint:          configuration.GetString(prefix + "endpoint"),
-		authBearerToken:   configuration.GetString(prefix + "bearer_token"),
+func defaultConfig() *config {
+	return &config{
 		timeoutSeconds:    10,
 		maxRetries:        3,
 		backoffSeconds:    3,
@@ -94,6 +78,12 @@ func newConfigWithDefaults(configuration util.Configuration, prefix string) *con
 		nWorkers:          5,
 		bufferSize:        10_000,
 	}
+}
+
+func newConfigWithDefaults(configuration util.Configuration, prefix string) *config {
+	c := defaultConfig()
+	c.endpoint = configuration.GetString(prefix + "endpoint")
+	c.authBearerToken = configuration.GetString(prefix + "bearer_token")
 
 	if bufferSize := configuration.GetInt(prefix + "buffer_size"); bufferSize > 0 {
 		c.bufferSize = bufferSize
@@ -157,30 +147,6 @@ func (c *config) validate() error {
 	return nil
 }
 
-func detectEventType(key string, notification *filer_pb.EventNotification) eventType {
-	hasOldEntry := notification.OldEntry != nil
-	hasNewEntry := notification.NewEntry != nil
-
-	if !hasOldEntry && hasNewEntry {
-		return eventTypeCreate
-	}
-
-	if hasOldEntry && !hasNewEntry {
-		return eventTypeDelete
-	}
-
-	if hasOldEntry && hasNewEntry {
-		oldDir, _ := util.FullPath(key).DirAndName()
-		newDir := notification.NewParentPath
-		if newDir == "" {
-			newDir = oldDir
-		}
-		if oldDir != newDir || notification.OldEntry.Name != notification.NewEntry.Name {
-			return eventTypeRename
-		}
-
-		return eventTypeUpdate
-	}
-
-	return eventTypeUpdate
+func detectEventType(key string, n *filer_pb.EventNotification) eventType {
+	return eventType(notification.DetectEventType(key, n))
 }

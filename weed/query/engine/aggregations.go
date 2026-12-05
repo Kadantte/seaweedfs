@@ -116,8 +116,9 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 		// Read parquet file statistics
 		parquetStats, err := hybridScanner.ReadParquetStatistics(partitionPath)
 		if err != nil {
-			if isDebugMode(ctx) {
-				fmt.Printf("  ERROR: Failed to read parquet statistics: %v\n", err)
+			return dataSources, DataSourceError{
+				Source: "parquet_statistics",
+				Cause:  fmt.Errorf("partition %s: %w", partitionPath, err),
 			}
 		} else if len(parquetStats) == 0 {
 			if isDebugMode(ctx) {
@@ -139,10 +140,11 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 
 		// Count live log files (excluding those converted to parquet)
 		parquetSources := opt.engine.extractParquetSourceFiles(dataSources.ParquetFiles[partitionPath])
-		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, partitionPath, parquetSources)
+		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partitionPath, parquetSources)
 		if liveLogErr != nil {
-			if isDebugMode(ctx) {
-				fmt.Printf("  ERROR: Failed to count live log rows: %v\n", liveLogErr)
+			return dataSources, DataSourceError{
+				Source: "live_log_count",
+				Cause:  fmt.Errorf("partition %s: %w", partitionPath, liveLogErr),
 			}
 		} else {
 			dataSources.LiveLogRowCount += liveLogCount
@@ -172,7 +174,7 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 				if hybridScanner.brokerClient != nil {
 					entries, err := hybridScanner.brokerClient.GetUnflushedMessages(ctx, hybridScanner.topic.Namespace, hybridScanner.topic.Name, partition, 0)
 					if err == nil {
-						dataSources.BrokerUnflushedCount += int64(len(entries))
+						dataSources.BrokerUnflushedCount += hybridScanner.countRows(entries)
 						if isDebugMode(ctx) {
 							fmt.Printf("  Found %d unflushed broker messages\n", len(entries))
 						}
@@ -308,7 +310,7 @@ func (comp *AggregationComputer) computeGlobalMin(spec AggregationSpec, dataSour
 
 			liveLogMin, _, err := comp.engine.computeLiveLogMinMax(partition, spec.Column, partitionParquetSources)
 			if err != nil {
-				continue // Skip partitions with errors
+				return nil, err
 			}
 
 			if liveLogMin != nil {
@@ -384,7 +386,7 @@ func (comp *AggregationComputer) computeGlobalMax(spec AggregationSpec, dataSour
 
 			_, liveLogMax, err := comp.engine.computeLiveLogMinMax(partition, spec.Column, partitionParquetSources)
 			if err != nil {
-				continue // Skip partitions with errors
+				return nil, err
 			}
 
 			if liveLogMax != nil {
@@ -680,6 +682,10 @@ func (e *SQLEngine) tryFastParquetAggregationWithPlan(ctx context.Context, hybri
 	// Step 1: Determine strategy
 	strategy := optimizer.DetermineStrategy(aggregations)
 	if !strategy.CanUseFastPath {
+		return nil, false
+	}
+	// the statistics are of partition-directory parquet and logs, which hold none of a table's rows
+	if table, err := hybridScanner.topicTable(ctx); err != nil || table != nil {
 		return nil, false
 	}
 

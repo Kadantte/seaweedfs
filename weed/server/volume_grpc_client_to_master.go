@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -19,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -34,10 +36,14 @@ func (vs *VolumeServer) GetMaster(ctx context.Context) pb.ServerAddress {
 // the heartbeat loop owns that field and reconnects when the stream reports a
 // different leader than the connected peer.
 func (vs *VolumeServer) lookupRaftLeaderMaster(ctx context.Context) (pb.ServerAddress, error) {
+	return vs.lookupRaftLeaderMasterAmong(ctx, vs.SeedMasterNodes)
+}
+
+func (vs *VolumeServer) lookupRaftLeaderMasterAmong(ctx context.Context, masters []pb.ServerAddress) (pb.ServerAddress, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	leader, err := operation.LookupRaftLeaderMaster(ctx, vs.SeedMasterNodes, vs.grpcDialOption)
+	leader, err := operation.LookupRaftLeaderMaster(ctx, masters, vs.grpcDialOption)
 	if err != nil {
 		if isContextDoneErr(err) {
 			glog.V(1).Infof("volume server %s:%d: raft leader lookup: %v", vs.store.Ip, vs.store.Port, err)
@@ -51,6 +57,44 @@ func (vs *VolumeServer) lookupRaftLeaderMaster(ctx context.Context) (pb.ServerAd
 		glog.V(1).Infof("volume server %s:%d: raft leader %v (heartbeat peer %v)", vs.store.Ip, vs.store.Port, leader, current)
 	}
 	return leader, nil
+}
+
+// refreshLeaderFromPeers publishes the leader the configured masters report,
+// so lookups stop going to a master the heartbeat just lost while the loop
+// retries, and returns it so the loop can dial it next. Without an answer
+// within timeout no leader is published: the lost master is dead or no longer
+// leader, and a follower answers lookups from its own cache rather than
+// refusing them, so failing fast is the safer answer.
+//
+// The lost master is asked last. Each peer gets up to 5s, so when the lost
+// master is unreachable rather than refusing connections (a partition or a
+// powered-off host) asking it first spends the whole timeout and the live
+// peers that know the new leader are never asked.
+func (vs *VolumeServer) refreshLeaderFromPeers(lost pb.ServerAddress, timeout time.Duration) pb.ServerAddress {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	leader, err := vs.lookupRaftLeaderMasterAmong(ctx, mastersAskingLast(vs.SeedMasterNodes, lost))
+	if err != nil {
+		vs.setCurrentMaster("")
+		return ""
+	}
+	vs.setCurrentMaster(leader)
+	return leader
+}
+
+// mastersAskingLast returns masters with every entry equal to last moved to
+// the end, keeping the order of the rest.
+func mastersAskingLast(masters []pb.ServerAddress, last pb.ServerAddress) []pb.ServerAddress {
+	ordered := make([]pb.ServerAddress, 0, len(masters))
+	var tail []pb.ServerAddress
+	for _, m := range masters {
+		if last != "" && m.Equals(last) {
+			tail = append(tail, m)
+			continue
+		}
+		ordered = append(ordered, m)
+	}
+	return append(ordered, tail...)
 }
 
 func isContextDoneErr(err error) bool {
@@ -73,7 +117,10 @@ func (vs *VolumeServer) getCurrentMaster() pb.ServerAddress {
 }
 
 // setCurrentMaster updates vs.currentMaster under a write lock. The
-// heartbeat goroutine calls this whenever it (re)connects to a master.
+// heartbeat goroutine calls this only with a master known to be the leader:
+// one that answered a heartbeat as leader, or the one a follower named, on
+// the heartbeat stream or, after the stream failed, in its configuration.
+// After a failed stream with no leader named, it is cleared to "".
 func (vs *VolumeServer) setCurrentMaster(master pb.ServerAddress) {
 	vs.currentMasterLock.Lock()
 	vs.currentMaster = master
@@ -108,48 +155,106 @@ func (vs *VolumeServer) heartbeat() {
 	vs.store.SetDataCenter(vs.dataCenter)
 	vs.store.SetRack(vs.rack)
 
+	if len(vs.SeedMasterNodes) == 0 {
+		glog.Warningf("Volume server has no master nodes to heartbeat to; heartbeats disabled")
+		return
+	}
+
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.volume")
 
-	var err error
 	var newLeader pb.ServerAddress
 	duplicateRetryCount := 0
 	for vs.isHeartbeating {
+		triedHints := make(map[string]bool)
 		for _, master := range vs.SeedMasterNodes {
-			if newLeader != "" {
+			// Named leaders are tried on top of the seed scan rather than in
+			// the next seed's place: a peer that keeps naming a dead leader
+			// would otherwise eat that seed's slot on every pass and starve
+			// it. A fresh name is followed right away — the pending seed may
+			// be the master the stream just lost — and a name already dialed
+			// this pass is not dialed again.
+			for hints := 0; newLeader != "" && !newLeader.Equals(master) && !triedHints[newLeader.ToHttpAddress()] && hints < len(vs.SeedMasterNodes); hints++ {
 				// the new leader may actually is the same master
 				// need to wait a bit before adding itself
 				time.Sleep(3 * time.Second)
-				master = newLeader
-			}
-			vs.store.MasterAddress = master
-			newLeader, err = vs.doHeartbeatWithRetry(master, grpcDialOption, vs.pulsePeriod, duplicateRetryCount)
-			if err != nil {
-				glog.V(0).Infof("heartbeat to %s error: %v", master, err)
-
-				// Check if this is a duplicate UUID retry error
-				if strings.Contains(err.Error(), "duplicate UUIDs detected, retrying connection") {
-					duplicateRetryCount++
-					retryDelay := time.Duration(1<<(duplicateRetryCount-1)) * 2 * time.Second // exponential backoff: 2s, 4s, 8s
-					glog.V(0).Infof("Waiting %v before retrying due to duplicate UUID detection...", retryDelay)
-					time.Sleep(retryDelay)
-				} else {
-					// Regular error, reset duplicate retry count
-					duplicateRetryCount = 0
-					time.Sleep(vs.pulsePeriod)
+				triedHints[newLeader.ToHttpAddress()] = true
+				newLeader, duplicateRetryCount = vs.heartbeatOnce(newLeader, grpcDialOption, duplicateRetryCount)
+				if !vs.isHeartbeating {
+					break
 				}
-
-				stats.VolumeServerMasterDisconnections.WithLabelValues(master.String()).Inc()
+			}
+			if !vs.isHeartbeating {
+				break
+			}
+			if newLeader.Equals(master) {
+				// the seed dial covers a hint that names the seed itself
 				newLeader = ""
-				vs.store.MasterAddress = ""
-			} else {
-				// Successful connection, reset retry count
-				duplicateRetryCount = 0
+			}
+			triedHints[master.ToHttpAddress()] = true
+			named, retryCount := vs.heartbeatOnce(master, grpcDialOption, duplicateRetryCount)
+			duplicateRetryCount = retryCount
+			// A hint the cap left untried stays pending: the seed's answer
+			// replaces it only once it was dialed, so a stale name cannot
+			// keep a live leader from ever being tried.
+			if named != "" && (newLeader == "" || triedHints[newLeader.ToHttpAddress()]) {
+				newLeader = named
 			}
 			if !vs.isHeartbeating {
 				break
 			}
 		}
 	}
+}
+
+// heartbeatOnce makes one heartbeat attempt on target and returns the leader
+// the stream or the peer refresh named — "" when neither did — with the
+// running duplicate-UUID retry count.
+func (vs *VolumeServer) heartbeatOnce(target pb.ServerAddress, grpcDialOption grpc.DialOption, duplicateRetryCount int) (named pb.ServerAddress, retryCount int) {
+	newLeader, err := vs.doHeartbeatWithRetry(target, grpcDialOption, vs.pulsePeriod, duplicateRetryCount)
+	if err == nil {
+		// Successful connection, reset retry count
+		return newLeader, 0
+	}
+
+	glog.V(0).Infof("heartbeat to %s error: %v", target, err)
+
+	var leader pb.ServerAddress
+	retryCount = duplicateRetryCount
+	// Check if this is a duplicate UUID retry error
+	if strings.Contains(err.Error(), "duplicate UUIDs detected, retrying connection") {
+		retryCount++
+		retryDelay := time.Duration(1<<(retryCount-1)) * 2 * time.Second // exponential backoff: 2s, 4s, 8s
+		glog.V(0).Infof("Waiting %v before retrying due to duplicate UUID detection...", retryDelay)
+		time.Sleep(retryDelay)
+	} else {
+		// Regular error, reset duplicate retry count
+		retryCount = 0
+		// The lookup spends part of the retry delay rather than
+		// adding to it.
+		retryAt := time.Now().Add(vs.pulsePeriod)
+		lostRecently := time.Since(time.Unix(0, vs.leaderLostAt.Load())) < vs.pulsePeriod
+		leader = vs.refreshLeaderFromPeers(target, vs.pulsePeriod)
+		wait := time.Until(retryAt)
+		if wait > time.Second && (vs.getCurrentMaster() != "" || !vs.confirmedLeaderOnce.Load() || lostRecently) {
+			// A leader just named by the refresh usually accepts the
+			// next stream right away, an unregistered server has
+			// nothing else to do, and a master that just dropped the
+			// stream is usually back within a second, so reconnect
+			// promptly. Otherwise keep the pulse backoff.
+			wait = time.Second
+		}
+		time.Sleep(wait)
+	}
+
+	stats.VolumeServerMasterDisconnections.WithLabelValues(target.String()).Inc()
+	if leader != "" && !leader.Equals(target) {
+		// Dial the leader the other masters just named rather than
+		// the next seed, which can be the master this stream just
+		// lost: an unreachable master holds each dial for the gRPC
+		// connect timeout before the loop moves on.
+		return leader, retryCount
+	}
+	return "", retryCount
 }
 
 func (vs *VolumeServer) StopHeartbeat() (isAlreadyStopping bool) {
@@ -179,16 +284,52 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 		return "", err
 	}
 	glog.V(0).Infof("Heartbeat to: %v", masterAddress)
-	vs.setCurrentMaster(masterAddress)
 
 	doneChan := make(chan error, 1)
+	// The receiver asks for a fresh heartbeat here rather than sending it,
+	// since a gRPC stream allows only one sender at a time.
+	resendChan := make(chan struct{}, 1)
+
+	var registered atomic.Bool
+	recvDone := make(chan struct{})
+	defer func() {
+		cancel()
+		<-recvDone
+		if registered.Load() {
+			vs.leaderLostAt.Store(time.Now().UnixNano())
+		}
+	}()
 
 	go func() {
+		defer close(recvDone)
 		for {
 			in, err := stream.Recv()
 			if err != nil {
 				doneChan <- err
 				return
+			}
+			// A reply names the leader or comes from it, so it settles where
+			// lookups go before anything else on the reply is handled: a
+			// follower reply carries no other fields, and a leader stays the
+			// lookup target even when it rejects this registration.
+			if in.GetLeader() != "" {
+				// Only a follower names the leader. Publish the named leader right
+				// away, so lookups stop landing on this follower while the loop
+				// reconnects.
+				leader := pb.ServerAddress(in.GetLeader())
+				if !masterAddress.Equals(leader) {
+					glog.V(0).Infof("Volume Server found a new master newLeader: %v instead of %v", leader, masterAddress)
+					vs.setCurrentMaster(leader)
+					newLeader = leader
+					doneChan <- nil
+					return
+				}
+			} else if !registered.Load() {
+				// The leader answers every new heartbeat stream without naming a
+				// leader, so this peer is the one lookups should go to.
+				registered.Store(true)
+				vs.confirmedLeaderOnce.Store(true)
+				vs.setCurrentMaster(masterAddress)
 			}
 			if len(in.DuplicatedUuids) > 0 {
 				var duplicateDir []string
@@ -217,6 +358,8 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 					os.Exit(1)
 				}
 			}
+			vs.store.UpdateMaxVolumeIdSeen(needle.VolumeId(in.MaxVolumeId))
+			vs.store.UpdateLastSeenTopologyId(in.TopologyId)
 			volumeOptsChanged := false
 			if vs.store.GetPreallocate() != in.GetPreallocate() {
 				vs.store.SetPreallocate(in.GetPreallocate())
@@ -228,9 +371,9 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			}
 			if volumeOptsChanged {
 				if vs.store.MaybeAdjustVolumeMax() {
-					if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
-						glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", vs.getCurrentMaster(), err)
-						return
+					select {
+					case resendChan <- struct{}{}:
+					default:
 					}
 				}
 			}
@@ -240,15 +383,6 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			if in.GetResendFullVolumeList() {
 				glog.V(0).Infof("master %s asked for the full volume list", masterAddress)
 				vs.store.RequestFullVolumeList()
-			}
-			if in.GetLeader() != "" {
-				current := vs.getCurrentMaster()
-				if !current.Equals(pb.ServerAddress(in.GetLeader())) {
-					glog.V(0).Infof("Volume Server found a new master newLeader: %v instead of %v", in.GetLeader(), current)
-					newLeader = pb.ServerAddress(in.GetLeader())
-					doneChan <- nil
-					return
-				}
 			}
 		}
 	}()
@@ -356,6 +490,11 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
 				return "", err
 			}
+		case <-resendChan:
+			if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
+				return "", err
+			}
 		case <-volumeTickChan.C:
 			glog.V(4).Infof("volume server %s:%d heartbeat", vs.store.Ip, vs.store.Port)
 			vs.store.MaybeAdjustVolumeMax()
@@ -365,6 +504,12 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			}
 		case <-ecShardTickChan.C:
 			glog.V(4).Infof("volume server %s:%d ec heartbeat", vs.store.Ip, vs.store.Port)
+			if vs.ecShardCheckRunning.CompareAndSwap(false, true) {
+				go func() {
+					defer vs.ecShardCheckRunning.Store(false)
+					vs.store.CheckMountedEcShards()
+				}()
+			}
 			if err = stream.Send(vs.store.CollectErasureCodingHeartbeat()); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
